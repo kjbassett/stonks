@@ -26,8 +26,8 @@ def asymmetric_nll_loss(
     mu: torch.Tensor,
     target: torch.Tensor,
     var: torch.Tensor,
-    negative_pair_weight: float = 0.1,
-    false_positive_weight: float = 2.0,
+    negative_pair_weight: float = 1.0,
+    false_positive_weight: float = 1.0,
 ) -> torch.Tensor:
     """Gaussian NLL with asymmetric weighting based on prediction/target sign.
 
@@ -41,12 +41,18 @@ def asymmetric_nll_loss(
       (-, +): false_positive_weight — would buy a loser, most costly
       (-, -): negative_pair_weight — correct direction, magnitude doesn't matter
 
+    Both weights default to 1.0, i.e. a plain symmetric Gaussian NLL. The
+    asymmetry is opt-in so that a caller which does not set it gets the
+    textbook loss rather than a silently reshaped objective.
+
     Args:
         mu: Predicted mean, shape (N, 1).
         target: Actual target, shape (N, 1).
         var: Predicted variance, shape (N, 1).
-        negative_pair_weight: Loss weight when both target and prediction are negative.
-        false_positive_weight: Loss weight when target is negative but prediction is positive.
+        negative_pair_weight: Loss weight when both target and prediction are
+            negative. 1.0 disables this quadrant's reweighting.
+        false_positive_weight: Loss weight when target is negative but prediction
+            is positive. 1.0 disables this quadrant's reweighting.
 
     Returns:
         Per-sample loss tensor of shape (N, 1).
@@ -70,8 +76,8 @@ def asymmetric_mse_loss(
     mu: torch.Tensor,
     target: torch.Tensor,
     var: torch.Tensor = None,  # unused; accepted only for call-site parity with asymmetric_nll_loss
-    negative_pair_weight: float = 0.1,
-    false_positive_weight: float = 2.0,
+    negative_pair_weight: float = 1.0,
+    false_positive_weight: float = 1.0,
 ) -> torch.Tensor:
     """Plain MSE with the same asymmetric sign-based weighting as asymmetric_nll_loss.
 
@@ -86,8 +92,10 @@ def asymmetric_mse_loss(
         target: Actual target, shape (N, 1).
         var: Unused (kept so this can be passed to the same call sites as
             asymmetric_nll_loss without branching on phase).
-        negative_pair_weight: Loss weight when both target and prediction are negative.
-        false_positive_weight: Loss weight when target is negative but prediction is positive.
+        negative_pair_weight: Loss weight when both target and prediction are
+            negative. 1.0 (the default) gives plain symmetric MSE.
+        false_positive_weight: Loss weight when target is negative but prediction
+            is positive. 1.0 (the default) gives plain symmetric MSE.
 
     Returns:
         Per-sample loss tensor of shape (N, 1).
@@ -657,8 +665,8 @@ async def train_model(
     lr: float = 1e-4,
     patience=10,
     batches_before_validation: int | None = None,
-    negative_pair_weight: float = 0.1,
-    false_positive_weight: float = 2.0,
+    negative_pair_weight: float = 1.0,
+    false_positive_weight: float = 1.0,
     val_batches: int | None = None,
     val_smoothing_window: int = 3,
     pause_check: Optional[Callable] = None,
@@ -675,8 +683,10 @@ async def train_model(
         epochs: Maximum number of epochs for the main (NLL) training phase.
         lr: Adam learning rate.
         batches_before_validation: Validate every N batches (default: once per epoch).
-        negative_pair_weight: Loss weight when both target and prediction are negative.
-        false_positive_weight: Loss weight when target is negative but prediction positive.
+        negative_pair_weight: Loss weight when both target and prediction are
+            negative. 1.0 (the default) leaves the loss symmetric.
+        false_positive_weight: Loss weight when target is negative but prediction
+            positive. 1.0 (the default) leaves the loss symmetric.
         val_batches: Exact number of batches per validation pass. When set, the test
             loader is shuffled so each checkpoint sees a fresh random subset.
             When None, the full test set is used.

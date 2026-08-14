@@ -288,11 +288,13 @@ def create_model_space(max_timestamp, min_timestamp):
         "zero_width": DiscreteOrdinal(
             [0.01]  # [0.001, 0.05]
         ),  # |target| distance at which drop probability reaches 0
-        "negative_pair_weight": ContinuousRange(
-            1.0, 1.00000001
+        # 1.0 leaves the loss symmetric, matching the defaults in nn_model. Widen
+        # these to re-enable the asymmetric quadrant weighting.
+        "negative_pair_weight": DiscreteOrdinal(
+            [1.0]  # [0.1, 0.5, 1.0]
         ),  # loss weight when both target and prediction are negative (0 = ignore magnitude)
-        "false_positive_weight": ContinuousRange(
-            1.0, 1.00000001
+        "false_positive_weight": DiscreteOrdinal(
+            [1.0]  # [1.0, 1.5, 2.0]
         ),  # loss weight when target is negative but prediction is positive (buying a loser)
         # --- Pre-trunk subnetworks (0 layers = passthrough) ---
         # 0 is included in every depth so "no subnet" competes on equal footing —
