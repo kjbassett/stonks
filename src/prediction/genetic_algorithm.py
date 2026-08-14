@@ -7,6 +7,16 @@ from typing import Union
 
 _log = logging.getLogger("prediction.genetic_algorithm")
 
+# Organisms per generation. Every gene from create/load_model onward runs in the
+# parent process, so branches share the dataset objects by reference rather than
+# copying them; the marginal cost per organism is its model, optimizer state and
+# the two deepcopy checkpoints train_numerical_model keeps. Measured at 433 MB of
+# VRAM for the largest architecture this search space can select, so 8 organisms
+# use ~3.5 GB of the 16 GB card. natural_selection also needs at least 4 members
+# for its 50% survival rate to mean anything.
+POPULATION_SIZE = 8
+# Generations of selection and reproduction.
+GENERATIONS = 4
 # Maximum epochs for the main (NLL) training phase; early stopping usually ends it sooner.
 MAX_EPOCHS = 20
 # Train batches between validation passes.
@@ -76,9 +86,22 @@ async def run_genetic_algorithm(
     model_space, hyperparam_space, save_load_funcs = create_model_space(
         max_timestamp, min_timestamp
     )
-    # Run genetic algorithm to tune hyperparameters
+    # Run genetic algorithm to tune hyperparameters.
+    # goal="max" is required, not cosmetic: the score comes from
+    # train_trading_policy, which returns per-day compound return, so higher is
+    # better. Under ezmt's default goal="min", score_fitness assigns fitness 1.0
+    # to the *lowest* score, and both natural_selection and the final
+    # max(population) rank by fitness — so the search would evolve toward the
+    # worst-performing organisms.
     mt = ModelTuner(
-        model_space, hyperparam_space, save_load_funcs, None, "target", 1, 1,
+        model_space,
+        hyperparam_space,
+        save_load_funcs,
+        None,
+        "target",
+        generations=GENERATIONS,
+        pop_size=POPULATION_SIZE,
+        goal="max",
         directory=organisms_dir,
     )
     model = await mt.run(run_name, log_states=_parse_log_states(log_states))

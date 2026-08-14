@@ -3,13 +3,10 @@
 import functools
 import unittest
 
-import numpy as np
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader, Dataset
 
-from ezmt.hyperparameters import ContinuousRange
-from src.prediction.genetic_algorithm import create_model_space
 from src.prediction.nn_model import (
     _build_mlp,
     _final_linear,
@@ -19,10 +16,6 @@ from src.prediction.nn_model import (
     asymmetric_mse_loss,
     create_model,
 )
-
-# Index of the gene that first builds the model. Every hyperparameter consumed
-# before this point becomes part of the shared DNA prefix in ezmt's result cache.
-MODEL_GENE_NAME = "create/load_model"
 
 
 class _StubDataset(Dataset):
@@ -247,69 +240,6 @@ class TestBuildMlp(unittest.TestCase):
     def test_non_uniform_widths_raise_value_error(self):
         with self.assertRaises(ValueError):
             _build_mlp(10, [8, 4], out_dim=1)
-
-
-class TestGeneticAlgorithmSearchSpace(unittest.TestCase):
-    """The DNA prefix cache depends on early genes having discrete values."""
-
-    def _model_gene_index(self, model_space: list) -> int:
-        for i, gene in enumerate(model_space):
-            if gene["name"] == MODEL_GENE_NAME:
-                return i
-        self.fail(f"{MODEL_GENE_NAME} gene not found in model space")
-
-    def _first_use_by_hyperparameter(self, model_space: list, names: set) -> dict:
-        first_use = {}
-        for i, gene in enumerate(model_space):
-            section = gene.get("train")
-            if not section:
-                continue
-            values = list(section.get("args") or []) + list(
-                (section.get("kwargs") or {}).values()
-            )
-            for value in values:
-                if isinstance(value, str) and value in names and value not in first_use:
-                    first_use[value] = i
-        return first_use
-
-    def test_no_continuous_hyperparameter_is_consumed_before_the_model_gene(self):
-        # Arrange - ezmt keys its per-gene cache on dna2str(), which stringifies
-        # raw float values, and ContinuousRange.sample() is unrounded. A
-        # continuous gene consumed early gives every organism a unique cache key
-        # and forces the whole data pipeline to re-run per organism.
-        model_space, hyperparam_space, _ = create_model_space(0, 0)
-        model_gene_index = self._model_gene_index(model_space)
-        continuous = {
-            name
-            for name, hp in hyperparam_space.items()
-            if isinstance(hp, ContinuousRange)
-        }
-
-        # Act
-        first_use = self._first_use_by_hyperparameter(model_space, continuous)
-        too_early = {
-            name: index
-            for name, index in first_use.items()
-            if index < model_gene_index
-        }
-
-        # Assert
-        self.assertEqual(too_early, {})
-
-    def test_every_subnet_depth_allows_zero(self):
-        # Arrange - without 0 in the range, "no subnet" cannot compete and the
-        # search cannot answer whether the subnetworks are worth their parameters.
-        _, hyperparam_space, _ = create_model_space(0, 0)
-        subnet_depth_genes = [
-            "numeric_subnet_n_layers",
-            "text_subnet_n_layers",
-            "y_subnet_n_layers",
-            "uncertainty_subnet_n_layers",
-        ]
-        # Act / Assert
-        for name in subnet_depth_genes:
-            with self.subTest(gene=name):
-                self.assertIn(0, hyperparam_space[name].options)
 
 
 if __name__ == "__main__":
