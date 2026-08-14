@@ -4,8 +4,13 @@ import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from ezmt.hyperparameters import ContinuousRange
-from ezmt.organism import copies_arguments
-from src.prediction.genetic_algorithm import create_model_space, run_genetic_algorithm
+from ezmt.model_tuner import ModelTuner
+from ezmt.organism import copies_arguments, dna2str
+from src.prediction.genetic_algorithm import (
+    POPULATION_SIZE,
+    create_model_space,
+    run_genetic_algorithm,
+)
 
 # The gene that first builds a model. Organisms share a single DNA prefix up to
 # this point, so it is the boundary where the population branches.
@@ -117,6 +122,58 @@ class TestOrganismBranchingMemory(unittest.TestCase):
 
         # Assert
         self.assertTrue(all(i < branch_index for i in pooled_indices))
+
+
+class TestPopulationBranching(unittest.TestCase):
+    """Where the population forks decides how often the data pipeline runs.
+
+    Built through a real ModelTuner rather than a hand-rolled stand-in, because
+    the substitution of hyperparameters into the cache key happens inside ezmt
+    and is exactly the part worth checking.
+    """
+
+    def _branch_counts(self) -> list:
+        model_space, hyperparam_space, save_load_funcs = create_model_space(0, 0)
+        tuner = ModelTuner(
+            model_space,
+            hyperparam_space,
+            save_load_funcs,
+            None,
+            "target",
+            generations=1,
+            pop_size=POPULATION_SIZE,
+            goal="max",
+        )
+        tuner.populate_init("branching_probe")
+        return [
+            len({dna2str(o.dna[: i + 1], o.parameters) for o in tuner.population})
+            for i in range(len(tuner.model_space))
+        ]
+
+    def test_data_pipeline_runs_once_for_the_whole_population(self):
+        # Arrange - genes before the model gene are the expensive shared ones.
+        # They must render identically across organisms, which is why every
+        # hyperparameter they consume is pinned to a single discrete value.
+        model_space, _, _ = create_model_space(0, 0)
+        branch_index = _model_gene_index(model_space)
+
+        # Act
+        counts = self._branch_counts()
+
+        # Assert
+        self.assertEqual(counts[:branch_index], [1] * branch_index)
+
+    def test_population_forks_once_it_reaches_the_model(self):
+        # Arrange - if this collapses to 1, organisms share one cached result and
+        # only the first ever trains, so the search silently does nothing.
+        model_space, _, _ = create_model_space(0, 0)
+        branch_index = _model_gene_index(model_space)
+
+        # Act
+        counts = self._branch_counts()
+
+        # Assert
+        self.assertGreater(counts[branch_index], 1)
 
 
 class TestSearchSpace(unittest.TestCase):
