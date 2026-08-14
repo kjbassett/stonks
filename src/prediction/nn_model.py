@@ -103,6 +103,51 @@ def asymmetric_mse_loss(
     return loss
 
 
+class _ResidualBlock(nn.Module):
+    """Pre-norm residual block: ``x + Dropout(Activation(Linear(LayerNorm(x))))``.
+
+    The identity term is what makes depth safe. In a plain stack the Jacobian is
+    a product of per-layer Jacobians, so its magnitude is (per-layer gain)^depth
+    and the signal dies or explodes exponentially. Here each layer contributes
+    ``(I + J_f)``, and expanding the product leaves a standalone ``I`` term, so
+    gradient always has an unattenuated path back to the input — a block that
+    learns nothing costs nothing instead of costing a constant factor.
+
+    Pre-norm (normalize the branch input) rather than post-norm (normalize the
+    sum): post-norm places a LayerNorm *on* the residual path, re-attenuating it
+    and requiring learning-rate warm-up to train. Pre-norm keeps the identity
+    path clean all the way to the input.
+
+    Dropout sits inside the branch, never on the identity path, so stacking
+    blocks does not compound the drop probability along the residual stream.
+    """
+
+    def __init__(self, dim: int, dropout_rate: float, activation=nn.ReLU) -> None:
+        """Initialise the block.
+
+        Args:
+            dim: Feature width; input and output are both this size.
+            dropout_rate: Dropout probability applied inside the branch.
+            activation: Activation class used inside the branch.
+        """
+        super().__init__()
+        self.norm = nn.LayerNorm(dim)
+        self.linear = nn.Linear(dim, dim)
+        self.activation = activation()
+        self.dropout = nn.Dropout(dropout_rate)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        """Apply the block.
+
+        Args:
+            x: Input tensor of shape (N, dim).
+
+        Returns:
+            Tensor of shape (N, dim).
+        """
+        return x + self.dropout(self.activation(self.linear(self.norm(x))))
+
+
 def _build_mlp(
     in_dim: int,
     hidden_layers: list,
@@ -110,7 +155,16 @@ def _build_mlp(
     activation=nn.ReLU,
     dropout_rate: float = 0.0,
 ) -> nn.Module:
-    """Build a small MLP, with two distinct "empty" behaviors depending on role.
+    """Build a residual MLP, with two distinct "empty" behaviors depending on role.
+
+    The first hidden layer is a plain projection because it changes shape and so
+    cannot be residual; every subsequent layer is a _ResidualBlock. A LayerNorm
+    closes the stack: residual accumulation grows activation scale as roughly
+    sqrt(depth), and the output projection needs a normalized input.
+
+    All hidden widths are expected to be equal (create_model builds
+    ``[width] * n_layers``). A width change mid-stack would break the residual
+    shape match, so it is rejected rather than silently falling back.
 
     Args:
         in_dim: Input dimension.
@@ -120,28 +174,37 @@ def _build_mlp(
             config returns nn.Identity() (zero params, no state_dict keys).
             When set, this is a post-trunk "head" — an empty config returns a
             bare nn.Linear(in_dim, out_dim), matching a plain single-layer head.
-            This distinction (Identity vs bare Linear) is deliberate: it's what
-            lets a model built with all-empty subnet configs have byte-identical
-            module structure/state_dict keys to a model with no subnets at all,
-            so existing saved checkpoints keep loading under default config.
-        activation: Activation class used between hidden layers.
-        dropout_rate: Dropout probability after each hidden layer.
+            This distinction (Identity vs bare Linear) is deliberate: it keeps a
+            model built with all-empty subnet configs structurally identical to
+            one with no subnets at all.
+        activation: Activation class used in the projection and in each block.
+        dropout_rate: Dropout probability inside each block and after the
+            input projection.
 
     Returns:
-        nn.Identity, a bare nn.Linear, or an nn.Sequential MLP.
+        nn.Identity, a bare nn.Linear, or an nn.Sequential residual MLP.
+
+    Raises:
+        ValueError: If ``hidden_layers`` contains more than one distinct width.
     """
     if not hidden_layers:
         return nn.Identity() if out_dim is None else nn.Linear(in_dim, out_dim)
 
-    layers = []
-    prev_dim = in_dim
-    for width in hidden_layers:
-        layers.append(nn.Linear(prev_dim, width))
-        layers.append(activation())
-        layers.append(nn.Dropout(dropout_rate))
-        prev_dim = width
+    if len(set(hidden_layers)) > 1:
+        raise ValueError(
+            f"Residual blocks require a uniform hidden width, got {hidden_layers}"
+        )
+    width = hidden_layers[0]
+
+    # Input projection: changes shape, so it stays a plain layer.
+    layers = [nn.Linear(in_dim, width), activation(), nn.Dropout(dropout_rate)]
+    layers += [
+        _ResidualBlock(width, dropout_rate, activation=activation)
+        for _ in range(len(hidden_layers) - 1)
+    ]
+    layers.append(nn.LayerNorm(width))
     if out_dim is not None:
-        layers.append(nn.Linear(prev_dim, out_dim))
+        layers.append(nn.Linear(width, out_dim))
     return nn.Sequential(*layers)
 
 
@@ -212,19 +275,54 @@ class NumericalModel(nn.Module):
 
         trunk_input_dim = numeric_out_dim + text_out_dim
 
-        layers = []
-        for layer in range(n_hidden_layers):
-            layer_input = trunk_input_dim if layer == 0 else hidden_dim
-            layers.append(nn.Linear(layer_input, hidden_dim))
-            layers.append(nn.ReLU())
-            layers.append(nn.Dropout(dropout_rate))
-        self.fc = nn.Sequential(*layers)
+        # Same residual construction as the subnets: a plain input projection
+        # followed by n-1 residual blocks and a closing LayerNorm.
+        self.fc = _build_mlp(
+            trunk_input_dim, [hidden_dim] * n_hidden_layers, dropout_rate=dropout_rate
+        )
 
         # Two separate heads: mean and variance
         self.mean_head = _build_mlp(hidden_dim, y_subnet_layers, out_dim=output_dim, dropout_rate=dropout_rate)
         self.variance_head = _build_mlp(
             hidden_dim, uncertainty_subnet_layers, out_dim=output_dim, dropout_rate=dropout_rate
         )
+
+        self._init_weights()
+
+    def _init_weights(self) -> None:
+        """Initialise every Linear layer for stable signal propagation.
+
+        PyTorch's default for nn.Linear is kaiming_uniform_(a=sqrt(5)), giving
+        weight variance 1/(3*fan_in) and so a per-layer activation-variance gain
+        of 0.5 * fan_in * 1/(3*fan_in) = 1/6 under ReLU. That is survivable at
+        depth 3 and fatal by depth 15, where activations hit a bias-driven floor
+        and the output stops depending on the input at all. Kaiming for ReLU
+        (variance 2/fan_in) sets that gain to 1.
+
+        The two head output layers are zero-initialised instead: nothing follows
+        them, so ReLU-gain Kaiming would over-scale, and starting at zero makes
+        the model predict mu=0 with the variance seeded by
+        train_numerical_model — the marginal distribution of the standardized
+        target, i.e. a calibrated baseline rather than a random offset.
+
+        Zeroing the head output weights means the first optimizer step updates
+        only those two layers — with the weight at zero, d(mu)/d(trunk) is zero,
+        so nothing upstream sees gradient yet. They become non-zero after that
+        one step and the rest of the network trains normally from step two. This
+        is expected, not a bug.
+
+        LayerNorm's defaults (unit weight, zero bias) are already correct and
+        are left alone.
+        """
+        for module in self.modules():
+            if isinstance(module, nn.Linear):
+                nn.init.kaiming_normal_(module.weight, nonlinearity="relu")
+                nn.init.zeros_(module.bias)
+
+        for head in (self.mean_head, self.variance_head):
+            output_layer = _final_linear(head)
+            nn.init.zeros_(output_layer.weight)
+            nn.init.zeros_(output_layer.bias)
 
     def forward(self, x):
         h = self.numeric_subnet(x[:, : self.numeric_dim])
@@ -488,11 +586,12 @@ def create_model(
 ) -> NumericalModel:
     """Create a NumericalModel with the given architecture.
 
-    New parameters are all appended strictly after the original four —
-    ezmt organisms saved before this feature existed replay their exact old
-    positional args against this live function, so every new parameter must
-    default to reproducing the original single-trunk, bare-Linear-head
-    architecture unchanged.
+    New parameters are all appended strictly after the original four, so ezmt
+    organisms saved before the subnetwork feature existed can still replay their
+    old positional args against this signature. Note that the *weights* of such
+    organisms are no longer loadable: model version 2 rebuilt the trunk and
+    subnets as residual blocks, which changes the state_dict keys. load_model
+    rejects version-1 checkpoints explicitly; they must be retrained.
 
     Each subnetwork's width is a multiplier of the dimension it's actually
     summarizing (numeric_input_dim, text_input_dim, or the trunk's hidden_dim
@@ -651,7 +750,10 @@ async def train_model(
     return (*final_result, warmup_mse)
 
 
-_CURRENT_MODEL_VERSION = 1
+# 2: trunk and subnets rebuilt as pre-norm residual blocks with LayerNorm and
+#    Kaiming init. Version-1 checkpoints have incompatible state_dict keys and
+#    must be retrained.
+_CURRENT_MODEL_VERSION = 2
 
 
 def load_model(
