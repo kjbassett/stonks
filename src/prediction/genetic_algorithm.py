@@ -229,8 +229,15 @@ def create_model_space(max_timestamp, min_timestamp):
         "num_news": DiscreteOrdinal(
             [1]
         ),  # number of news articles previous to the current row to include
-        "news_history_threshold": ContinuousRange(
-            24 * 60 * 60, 24 * 60 * 60 + 0.00000001  # 5 * 24 * 60 * 60
+        # PINNED-EARLY GENE. Consumed by load_data, the very first gene, so its
+        # value is part of every organism's DNA prefix. ezmt keys its result cache
+        # on dna2str(), which stringifies the raw float, and ContinuousRange.sample()
+        # returns an unrounded random.uniform() — so even a 1e-8-wide range gives
+        # every organism a distinct key and defeats the cache entirely, making each
+        # organism re-run the whole data pipeline and hold its own copy of the state.
+        # Any gene consumed before create/load_model must be DiscreteOrdinal.
+        "news_history_threshold": DiscreteOrdinal(
+            [24 * 60 * 60]  # [5 * 24 * 60 * 60]
         ),  # The oldest a news article could be
         "target_offset": DiscreteOrdinal(
             [24]  # How far in the future we are predicting. "next_close" is an option
@@ -250,27 +257,36 @@ def create_model_space(max_timestamp, min_timestamp):
         "max_one_hot_categories": DiscreteOrdinal(
             [20]
         ),  # maximum number of categories/columns will be created per original column when one-hot encoding
+        # --- Late genes: consumed at create/load_model and train/predict, the last
+        # two steps of the pipeline. Everything before them stays a single shared
+        # DNA prefix, so opening these up costs one model + optimizer state per
+        # branch rather than a full duplicate of the data pipeline.
         "n_hidden_layers": DiscreteOrdinal(
-            [8]  # [1, 2, 3, 4, 5, 6, 7]
-        ),  # number of hidden layers in NN
+            [2, 3, 4, 6, 8, 12]
+        ),  # number of hidden layers in NN (1 projection + n-1 residual blocks)
         "hidden_dim": DiscreteOrdinal(
-            [750]  # [100, 250, 500, 750, 1000]
+            [250, 500, 750]  # [100, 1000]
         ),  # number of nodes per hidden layer
         "dropout_rate": ContinuousRange(
-            0.3, 0.30000000001  # 4
-        ),  # chance of dropout per dropout layer in NN
-        "learning_rate": ContinuousRange(1e-5, 1e-5 + 1e-10),
-        "missing_data_%_threshold": ContinuousRange(
-            0.1, 0.10000000001  # 0.05, 0.2
+            0.0, 0.15
+        ),  # chance of dropout per dropout layer in NN. Kept low because depth
+        # multiplies it: at p=0.3 over 15 layers only 0.7^15 = 0.5% of a unit's
+        # path survives end to end, which is erasure rather than regularisation.
+        "learning_rate": ContinuousRange(1e-4, 3e-3),  # 1e-5 was compensating for a
+        # network that could not propagate gradient; LayerNorm removes that need.
+        # PINNED-EARLY GENE (filter_out_missing_data) — see news_history_threshold.
+        "missing_data_%_threshold": DiscreteOrdinal(
+            [0.1]  # [0.05, 0.2]
         ),  # threshold of % of missing data to remove pt.
         "patience": DiscreteOrdinal(
             [20]
         ),
-        "max_drop_prob": ContinuousRange(
-            0, 0.000000001  # 0, 0.6
+        # PINNED-EARLY GENES (drop_near_zero) — see news_history_threshold.
+        "max_drop_prob": DiscreteOrdinal(
+            [0.0]  # [0.0, 0.3, 0.6]
         ),  # probability of dropping a target=0 row (decays to 0 by zero_width); 0 = disabled
-        "zero_width": ContinuousRange(
-            0.01, 0.01000001  # 0.001, 0.05
+        "zero_width": DiscreteOrdinal(
+            [0.01]  # [0.001, 0.05]
         ),  # |target| distance at which drop probability reaches 0
         "negative_pair_weight": ContinuousRange(
             1.0, 1.00000001
@@ -278,23 +294,28 @@ def create_model_space(max_timestamp, min_timestamp):
         "false_positive_weight": ContinuousRange(
             1.0, 1.00000001
         ),  # loss weight when target is negative but prediction is positive (buying a loser)
-        # --- Pre-trunk subnetworks (0 layers = passthrough, today's behavior) ---
-        "numeric_subnet_n_layers": DiscreteOrdinal([3]),  # [0, 1, 2, 3]
+        # --- Pre-trunk subnetworks (0 layers = passthrough) ---
+        # 0 is included in every depth so "no subnet" competes on equal footing —
+        # that comparison is the only thing that answers whether the subnetworks
+        # earn their parameters.
+        "numeric_subnet_n_layers": DiscreteOrdinal([0, 1, 2, 3]),
         "numeric_subnet_width_mult": ContinuousRange(
-            1.0, 1.00000001  # 0.25, 2.0
+            0.25, 2.0
         ),  # numeric subnet hidden width as a multiple of its own input dim
-        "text_subnet_n_layers": DiscreteOrdinal([3]),  # [0, 1, 2, 3]
+        "text_subnet_n_layers": DiscreteOrdinal([0, 1, 2, 3]),
         "text_subnet_width_mult": ContinuousRange(
-            1.0, 1.00000001  # 0.25, 2.0
-        ),  # text subnet hidden width as a multiple of text_input_dim
-        # --- Post-trunk heads (0 layers = bare nn.Linear, today's behavior) ---
-        "y_subnet_n_layers": DiscreteOrdinal([3]),  # [0, 1, 2]
+            0.25, 2.0
+        ),  # text subnet hidden width as a multiple of text_input_dim. text_input_dim
+        # is 384 against roughly 50 numeric features, so the embeddings dominate the
+        # trunk input by raw dimension; a multiplier below 1.0 is what rebalances it.
+        # --- Post-trunk heads (0 layers = bare nn.Linear) ---
+        "y_subnet_n_layers": DiscreteOrdinal([0, 1, 2]),
         "y_subnet_width_mult": ContinuousRange(
-            1, 1.00000001  # 0.25, 2.0
+            0.25, 2.0
         ),  # y-subnet hidden width as a multiple of hidden_dim
-        "uncertainty_subnet_n_layers": DiscreteOrdinal([3]),  # [0, 1, 2]
+        "uncertainty_subnet_n_layers": DiscreteOrdinal([0, 1, 2]),
         "uncertainty_subnet_width_mult": ContinuousRange(
-            1, 1.00000001  # 0.25, 2.0
+            0.25, 2.0
         ),  # uncertainty-subnet hidden width as a multiple of hidden_dim
         # --- Two-phase (mean warm-up) training ---
         "warmup_max_epochs": DiscreteOrdinal(
