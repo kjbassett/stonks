@@ -2,6 +2,7 @@ import collections
 import copy
 import datetime
 import logging
+import math
 import os
 from typing import Callable, Optional
 
@@ -16,6 +17,9 @@ from torch.utils.data import DataLoader
 from tqdm import tqdm
 
 from src.ml_diagnostics.checks import _compute_classification_metrics
+
+# Max L2 norm for gradient clipping during training.
+MAX_GRAD_NORM = 1.0
 
 
 def asymmetric_nll_loss(
@@ -146,6 +150,29 @@ def _final_linear(module: nn.Module) -> nn.Linear:
     return module if isinstance(module, nn.Linear) else module[-1]
 
 
+def _inverse_softplus(value: float) -> float:
+    """Return the pre-softplus value that softplus maps to ``value``.
+
+    ``NumericalModel.forward`` applies softplus to the variance head's raw output,
+    so seeding that head to predict a known variance means writing the *inverse*
+    into its bias — writing the variance directly yields softplus(variance)
+    instead (e.g. 1.0 becomes 1.31).
+
+    Args:
+        value: Desired post-softplus output. Must be positive.
+
+    Returns:
+        The pre-softplus value ``b`` such that ``softplus(b) == value``.
+
+    Raises:
+        ValueError: If ``value`` is not positive; softplus has no inverse there.
+    """
+    if value <= 0:
+        raise ValueError(f"softplus output must be positive, got {value}")
+    # expm1 stays accurate for small values, where exp(v) - 1 loses precision.
+    return math.log(math.expm1(value))
+
+
 class NumericalModel(nn.Module):
     def __init__(
         self,
@@ -249,7 +276,10 @@ async def _run_validation(
                 await pause_check()
             x_batch = x_batch.to(device)
             y_batch = y_batch.to(device).unsqueeze(1)
-            weights = weights.to(device)
+            # unsqueeze to (N, 1) to match the loss shape. Without it, (N, 1) * (N,)
+            # broadcasts to an (N, N) outer product, which silently discards the
+            # per-sample weighting and inflates the reported loss by batch_size.
+            weights = weights.to(device).unsqueeze(1)
 
             mu, var = model(x_batch)
             loss = loss_fn(mu, y_batch, var)
@@ -321,7 +351,7 @@ async def train_numerical_model(
     y_all = np.concatenate([y.numpy() for _, y, _, _ in train_loader], axis=0)
     init_var = np.var(y_all) + 1e-6
     with torch.no_grad():
-        _final_linear(model.variance_head).bias.data.fill_(init_var)
+        _final_linear(model.variance_head).bias.data.fill_(_inverse_softplus(init_var))
 
     best_smoothed_loss = float("inf")
     best_state_dict = None
@@ -350,7 +380,8 @@ async def train_numerical_model(
             global_step += 1
             x_batch = x_batch.to(device)
             y_batch = y_batch.to(device).unsqueeze(1)
-            weights = weights.to(device)
+            # See _run_validation: (N, 1) * (N,) would broadcast to (N, N).
+            weights = weights.to(device).unsqueeze(1)
 
             optimizer.zero_grad()
             mu, var = model(x_batch)
@@ -358,6 +389,8 @@ async def train_numerical_model(
             loss = (loss * weights).mean()
             train_loss_history.append(loss.item())
             loss.backward()
+            # Gaussian NLL produces large gradients when predicted variance is small.
+            torch.nn.utils.clip_grad_norm_(model.parameters(), MAX_GRAD_NORM)
             optimizer.step()
 
             # --- Validation every N batches ---
