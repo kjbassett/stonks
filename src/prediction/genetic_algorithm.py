@@ -6,6 +6,18 @@ from ezmt.organism import dna2str
 from typing import Union
 
 _log = logging.getLogger("prediction.genetic_algorithm")
+
+# Maximum epochs for the main (NLL) training phase; early stopping usually ends it sooner.
+MAX_EPOCHS = 20
+# Train batches between validation passes.
+BATCHES_BEFORE_VALIDATION = 250
+# Batches sampled per validation pass. The test loader is shuffled when this is
+# set, so each pass sees a fresh random subset and the reported loss carries a
+# sampling error of roughly sqrt(2/N). At batch_size 64 that is ~2.5% for 50
+# batches and ~1.4% for 150 — worth the extra forward passes because this value
+# drives both best-checkpoint selection and early stopping, and noise there means
+# selecting checkpoints that are only randomly better.
+VAL_BATCHES = 150
 from stonks.src.plot import plot_training
 from src.data_access.dao_manager import dao_manager
 from src.prediction.dataset import create_datasets
@@ -619,13 +631,13 @@ def create_model_space(max_timestamp, min_timestamp):
                     "train_dataset",
                     "test_dataset",
                     "batch_size",
-                    20,  # epochs
+                    MAX_EPOCHS,
                 ],
                 "kwargs": {
                     "lr": "learning_rate",
                     "patience": "patience",
-                    "batches_before_validation": 250,
-                    "val_batches": 50,
+                    "batches_before_validation": BATCHES_BEFORE_VALIDATION,
+                    "val_batches": VAL_BATCHES,
                     "negative_pair_weight": "negative_pair_weight",
                     "false_positive_weight": "false_positive_weight",
                     "warmup_max_epochs": "warmup_max_epochs",
