@@ -145,11 +145,20 @@ def construct_inner_query(
         end_col = "t.end"
         columns += [
             f"{end_col} AS timestamp",  # bar end — when all bar features are available
-            "t.open",
-            "t.high",
-            "t.low",
+            # Raw price levels are deliberately not selected as features. They
+            # are standardised against statistics pooled across every company,
+            # so a level encodes how expensive a company is rather than anything
+            # directional, and scaling open/high/low/close independently
+            # destroys the within-bar relationships that carry the information.
+            # The scale-free bar shape below replaces them. `close` is still
+            # selected because downstream code needs it as metadata (dataset
+            # meta, raw_price_data, unscale_data) — it is excluded from model
+            # features by NON_FEATURE_COLS in dataset.py.
             "t.close",
-            "t.avg_close",
+            "CAST(t.high - t.low AS REAL) / NULLIF(t.close, 0) as range_pct",
+            "CAST(t.close - t.open AS REAL) / NULLIF(t.close, 0) as body_pct",
+            "CAST(t.close - t.low AS REAL) / NULLIF(t.high - t.low, 0) as close_location",
+            "CAST(t.high - MAX(t.open, t.close) AS REAL) / NULLIF(t.close, 0) as upper_wick_pct",
             "t.cv_close",
             "t.price_change",
             "t.avg_volume",

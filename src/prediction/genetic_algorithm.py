@@ -30,7 +30,7 @@ BATCHES_BEFORE_VALIDATION = 250
 VAL_BATCHES = 150
 from stonks.src.plot import plot_training
 from src.data_access.dao_manager import dao_manager
-from src.prediction.dataset import create_datasets
+from src.prediction.dataset import NON_FEATURE_COLS, create_datasets
 from src.prediction.nn_model import create_model, train_model, load_model, infer
 from src.ml_diagnostics.checks import run_data_quality_checks
 from src.prediction.pipeline_components import (
@@ -577,7 +577,9 @@ def create_model_space(max_timestamp, min_timestamp):
                 "func": get_num_x_columns,
                 "args": ["train_data"],
                 "kwargs": {
-                    "ignore_cols": ["symbol", "timestamp", "target"],
+                    # Must match what the datasets actually treat as features,
+                    # or the model is built with the wrong input dimension.
+                    "ignore_cols": sorted(NON_FEATURE_COLS),
                     "num_news": "num_news",
                     "embedding_lookup": "embedding_lookup",
                 },

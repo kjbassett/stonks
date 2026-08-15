@@ -24,8 +24,12 @@ from sklearn.linear_model import Ridge
 
 _log = logging.getLogger("ml_diagnostics.baselines")
 
+from src.prediction.dataset import NON_FEATURE_COLS as _DATASET_NON_FEATURE_COLS
+
 TARGET_COL = "target"
-NON_FEATURE_COLS = ("symbol", "timestamp", TARGET_COL)
+# Same exclusions the real datasets use, so baselines score the features the
+# model actually receives rather than a slightly different set.
+NON_FEATURE_COLS = tuple(sorted(_DATASET_NON_FEATURE_COLS))
 
 # Kept small deliberately. These are diagnostics, not candidate models -- a tuned
 # tree that beat the network would not tell us anything an untuned one does not.

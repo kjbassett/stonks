@@ -7,7 +7,12 @@ import torch
 from torch.utils.data import Dataset
 
 _NEWS_ID_PAT = re.compile(r"^news\d+_id$")
-_NON_X_COLS = {"target", "symbol", "timestamp"}
+# "close" is carried through the pipeline as metadata — dataset meta,
+# raw_price_data and unscale_data all need it — but it is not a model feature.
+# Standardised against pooled cross-company statistics it encodes a company's
+# price level, which is an identity proxy rather than a directional signal; the
+# scale-free bar-shape columns replace it.
+NON_FEATURE_COLS = {"target", "symbol", "timestamp", "close"}
 
 
 def _news_id_cols(df: pd.DataFrame) -> List[str]:
@@ -46,7 +51,7 @@ class HybridDataset(Dataset):
         first_emb = next(iter(embedding_lookup.values()), None)
         self.embedding_dim: int = len(first_emb) if first_emb is not None else 0
 
-        exclude = _NON_X_COLS | set(self.news_id_cols)
+        exclude = NON_FEATURE_COLS | set(self.news_id_cols)
         x_cols = [c for c in data.columns if c not in exclude and data[c].dtype != object]
         self._x_struct = data[x_cols].fillna(0).values.astype(np.float32)
 
@@ -100,7 +105,7 @@ class NumericalDataset(Dataset):
         self.timestamps = data["timestamp"].values
         self.closes = data["close"].values
         self.x = torch.tensor(
-            data[data.columns.difference(["target", "symbol", "timestamp"])].values,
+            data[data.columns.difference(sorted(NON_FEATURE_COLS))].values,
             dtype=torch.float32,
         )
         self.y, self.weights = _build_targets_and_weights(
