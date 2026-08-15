@@ -145,3 +145,6 @@ dmypy.json
 
 # Pyre type checker
 .pyre/
+
+# Cached feature frames for experiments (regenerate with experiments/cache_raw_frame.py)
+experiments/.cache/
