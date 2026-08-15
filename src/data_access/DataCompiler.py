@@ -146,6 +146,7 @@ def construct_inner_query(
         columns += [
             f"{end_col} AS timestamp",  # bar end — when all bar features are available
             "t.open",
+            "t.high",
             "t.low",
             "t.close",
             "t.avg_close",
