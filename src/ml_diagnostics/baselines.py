@@ -162,6 +162,54 @@ def compare_baselines(
     return pd.DataFrame(results).T
 
 
+def load_embedding_features(
+    organism_folder: str,
+    news_ids: pd.Series,
+    prefix: str = "emb_",
+) -> pd.DataFrame:
+    """Load per-row news embeddings as a wide frame of ``prefix``0..N columns.
+
+    The embeddings never appear as columns in the saved frames -- HybridDataset
+    joins them at __getitem__ time via each row's news id -- so a baseline run on
+    the frames alone silently omits most of what the network saw. Rows whose id
+    has no stored embedding get zeros, matching HybridDataset's behaviour.
+
+    Args:
+        organism_folder: Path to a saved organism version folder.
+        news_ids: Per-row news id, aligned to the frame being widened.
+        prefix: Column name prefix for the embedding dimensions.
+
+    Returns:
+        DataFrame of embedding columns indexed like ``news_ids``. Empty (zero
+        columns) when the organism stored no embeddings.
+    """
+    import pickle
+
+    with open(os.path.join(organism_folder, "knowledge.json")) as f:
+        lookup = json.load(f).get("embedding_lookup") or {}
+    if not lookup:
+        return pd.DataFrame(index=news_ids.index)
+
+    wanted = {i for i in news_ids.dropna().unique() if i in lookup}
+    vectors = {}
+    for news_id in wanted:
+        with open(os.path.join(organism_folder, lookup[news_id]), "rb") as f:
+            vectors[news_id] = np.asarray(pickle.load(f), dtype=np.float32)
+
+    dim = len(next(iter(vectors.values()))) if vectors else 0
+    if dim == 0:
+        return pd.DataFrame(index=news_ids.index)
+
+    zeros = np.zeros(dim, dtype=np.float32)
+    matrix = np.vstack([vectors.get(i, zeros) for i in news_ids])
+    _log.info(
+        "Loaded %d unique embeddings (dim %d) for %d rows", len(vectors), dim, len(news_ids)
+    )
+    return pd.DataFrame(
+        matrix, columns=[f"{prefix}{i}" for i in range(dim)], index=news_ids.index
+    )
+
+
 def load_organism_frames(organism_folder: str) -> tuple:
     """Load an organism's saved train and test frames.
 

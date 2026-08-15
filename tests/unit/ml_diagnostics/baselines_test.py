@@ -10,6 +10,7 @@ import pandas as pd
 
 from src.ml_diagnostics.baselines import (
     compare_baselines,
+    load_embedding_features,
     load_organism_frames,
     score_predictions,
     select_feature_columns,
@@ -155,6 +156,60 @@ class TestCompareBaselines(unittest.TestCase):
         results = compare_baselines(train, _signal_frame(150, 0.2, 9))
         # Assert
         self.assertGreater(results.loc["ridge", "r2"], 0.8)
+
+
+class TestLoadEmbeddingFeatures(unittest.TestCase):
+    def _organism_with_embeddings(self, folder: str, vectors: dict) -> None:
+        import pickle
+
+        lookup = {}
+        for news_id, vec in vectors.items():
+            name = f"{news_id}.pkl"
+            with open(os.path.join(folder, name), "wb") as f:
+                pickle.dump(np.asarray(vec, dtype=np.float32), f)
+            lookup[news_id] = name
+        with open(os.path.join(folder, "knowledge.json"), "w") as f:
+            json.dump({"embedding_lookup": lookup}, f)
+
+    def test_returns_one_column_per_embedding_dimension(self):
+        # Arrange
+        with tempfile.TemporaryDirectory() as folder:
+            self._organism_with_embeddings(folder, {"a": [1.0, 2.0, 3.0]})
+            ids = pd.Series(["a", "a"])
+            # Act
+            result = load_embedding_features(folder, ids)
+        # Assert
+        self.assertEqual(list(result.columns), ["emb_0", "emb_1", "emb_2"])
+        self.assertEqual(result.iloc[0].tolist(), [1.0, 2.0, 3.0])
+
+    def test_unknown_and_missing_ids_become_zero_vectors(self):
+        # Arrange - matches HybridDataset, which zero-fills rows with no article.
+        with tempfile.TemporaryDirectory() as folder:
+            self._organism_with_embeddings(folder, {"a": [1.0, 2.0]})
+            ids = pd.Series(["a", "unknown", None])
+            # Act
+            result = load_embedding_features(folder, ids)
+        # Assert
+        self.assertEqual(result.iloc[1].tolist(), [0.0, 0.0])
+        self.assertEqual(result.iloc[2].tolist(), [0.0, 0.0])
+
+    def test_organism_without_embeddings_yields_no_columns(self):
+        with tempfile.TemporaryDirectory() as folder:
+            with open(os.path.join(folder, "knowledge.json"), "w") as f:
+                json.dump({}, f)
+            result = load_embedding_features(folder, pd.Series(["a", "b"]))
+        self.assertEqual(len(result.columns), 0)
+        self.assertEqual(len(result), 2)
+
+    def test_index_is_preserved_for_safe_concatenation(self):
+        # Arrange - a misaligned index would silently scramble rows on concat.
+        with tempfile.TemporaryDirectory() as folder:
+            self._organism_with_embeddings(folder, {"a": [1.0]})
+            ids = pd.Series(["a", "a"], index=[7, 9])
+            # Act
+            result = load_embedding_features(folder, ids)
+        # Assert
+        self.assertEqual(result.index.tolist(), [7, 9])
 
 
 class TestLoadOrganismFrames(unittest.TestCase):
