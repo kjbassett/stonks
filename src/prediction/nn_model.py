@@ -838,9 +838,9 @@ def infer(model, dataset):
 
     data_loader = DataLoader(dataset, batch_size=32, shuffle=False)
 
-    preds, variances, symbols, timestamps, closes = [], [], [], [], []
+    preds, variances, symbols, timestamps, closes, targets = [], [], [], [], [], []
     with torch.no_grad():
-        for x_batch, _, _weights, meta in tqdm(data_loader, desc="Running inference"):
+        for x_batch, y_batch, _weights, meta in tqdm(data_loader, desc="Running inference"):
             x_batch = x_batch.to(device)
             meta = {
                 k: v.numpy() if isinstance(v, torch.Tensor) else v
@@ -853,11 +853,16 @@ def infer(model, dataset):
             symbols.extend(meta["symbol"])
             timestamps.extend(meta["timestamp"])
             closes.extend(meta["close"])
+            # NaN in true inference mode, where no future return exists yet.
+            # Carrying it through means validation output can be analysed
+            # directly instead of being re-joined to the preprocessed frame.
+            targets.extend(y_batch.numpy().flatten())
 
     predictions = pd.DataFrame(
         {
             "symbol": symbols,
             "timestamp": timestamps,
+            "target": targets,
             "prediction": preds,
             "variance": variances,
             "close": closes,

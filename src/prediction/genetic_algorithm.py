@@ -26,6 +26,8 @@ from src.prediction.pipeline_components import (
     load_data,
     save_torch_state,
     load_torch_state,
+    save_embedding_lookup,
+    load_embedding_lookup,
 )
 from src.trading.trading_engine import train_trading_policy, apply_trading_policy
 from webrock.decorator import plugin
@@ -383,6 +385,12 @@ def create_model_space(max_timestamp, min_timestamp):
         "warmup_patience": DiscreteOrdinal([10]),  # [3, 5, 8]
     }
     save_load_funcs = {
+        # Without an explicit handler ThePickler pickles each embedding array
+        # separately, producing tens of thousands of tiny files per organism.
+        "embedding_lookup": {
+            "save": save_embedding_lookup,
+            "load": load_embedding_lookup,
+        },
         "model_state_dict": {"save": save_torch_state, "load": load_torch_state},
         "optimizer_state_dict": {"save": save_torch_state, "load": load_torch_state},
         "scatter_figure": {"save": save_figure},

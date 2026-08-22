@@ -120,3 +120,51 @@ class TestFeatureCountMatchesDataset(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestEmbeddingLookupPersistence(unittest.TestCase):
+    """The lookup must round-trip as one file, not one file per embedding."""
+
+    def _lookup(self, n: int = 5, dim: int = 4) -> dict:
+        return {f"id{i}": np.arange(dim, dtype=np.float32) + i for i in range(n)}
+
+    def test_saves_a_single_archive(self):
+        # Arrange - ThePickler's generic path writes one pickle per array, which
+        # produced 17,255 files for a single organism.
+        import tempfile, os
+        from src.prediction.pipeline_components import save_embedding_lookup
+
+        with tempfile.TemporaryDirectory() as folder:
+            # Act
+            save_embedding_lookup(folder, "embedding_lookup", self._lookup())
+            # Assert
+            self.assertEqual(len(os.listdir(folder)), 1)
+
+    def test_round_trips_every_embedding(self):
+        import tempfile
+        from src.prediction.pipeline_components import (
+            load_embedding_lookup,
+            save_embedding_lookup,
+        )
+
+        # Arrange
+        lookup = self._lookup()
+        with tempfile.TemporaryDirectory() as folder:
+            # Act
+            name = save_embedding_lookup(folder, "embedding_lookup", lookup)
+            restored = load_embedding_lookup(folder, name)
+        # Assert
+        self.assertEqual(sorted(restored), sorted(lookup))
+        for key, value in lookup.items():
+            np.testing.assert_array_equal(restored[key], value)
+
+    def test_empty_lookup_round_trips(self):
+        import tempfile
+        from src.prediction.pipeline_components import (
+            load_embedding_lookup,
+            save_embedding_lookup,
+        )
+
+        with tempfile.TemporaryDirectory() as folder:
+            name = save_embedding_lookup(folder, "embedding_lookup", {})
+            self.assertEqual(load_embedding_lookup(folder, name), {})

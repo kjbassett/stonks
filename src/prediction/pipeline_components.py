@@ -538,3 +538,39 @@ def save_torch_state(folder, name, state):
 def load_torch_state(folder, file_name):
     path = os.path.join(folder, file_name)
     return torch.load(path)
+
+
+def save_embedding_lookup(folder: str, name: str, lookup: dict) -> str:
+    """Save a news-id -> embedding mapping as one compressed archive.
+
+    Without this, ThePickler falls back to its generic handler: the dict itself
+    is JSON-serialisable but its numpy values are not, so it writes one pickle
+    per embedding. A single run produced 17,255 files for ~27 MB of floats,
+    which on a 4 KB cluster size costs more than twice that on disk and turns
+    saving and loading an organism into tens of thousands of file operations.
+
+    Args:
+        folder: Organism version folder to write into.
+        name: State key being saved, used as the filename stem.
+        lookup: Mapping of news id to embedding array.
+
+    Returns:
+        The written file's name, to be stored in place of the object.
+    """
+    file_name = f"{name}.npz"
+    np.savez_compressed(os.path.join(folder, file_name), **lookup)
+    return file_name
+
+
+def load_embedding_lookup(folder: str, file_name: str) -> dict:
+    """Load a mapping saved by save_embedding_lookup.
+
+    Args:
+        folder: Organism version folder.
+        file_name: Archive name recorded in knowledge.json.
+
+    Returns:
+        Mapping of news id to embedding array.
+    """
+    with np.load(os.path.join(folder, file_name)) as archive:
+        return {key: archive[key] for key in archive.files}
