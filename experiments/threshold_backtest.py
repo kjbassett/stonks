@@ -29,11 +29,24 @@ import numpy as np
 import pandas as pd
 from scipy import stats
 
-ORGANISM = r"H:/organisms/stonk/2026-08-16_03-24-29"
-FILES = {
-    "test (early stopping)": "2279951106832_1786875075121.csv",
-    "validation (held out)": "2278921402544_1786875075268.csv",
+ORGANISM = r"H:/organisms/holdout_180d/2026-08-22_12-22-38"
+# Resolved from knowledge.json rather than hardcoded: filenames are content
+# hashes that change every run, so naming them directly breaks on each new
+# organism and silently points at the wrong file if one is reused.
+FILE_KEYS = {
+    "test (early stopping)": "predictions",
+    "validation (held out)": "validation_predictions",
 }
+
+
+def resolve_files(organism: str = ORGANISM) -> dict:
+    """Map each label to the saved file for its knowledge key."""
+    with open(os.path.join(organism, "knowledge.json")) as f:
+        knowledge = json.load(f)
+    return {label: knowledge[key] for label, key in FILE_KEYS.items()}
+
+
+FILES = resolve_files()
 # Fractions of the positive-prediction pool to keep, most permissive first.
 KEEP_FRACTIONS = [1.00, 0.50, 0.25, 0.10, 0.05, 0.01]
 
