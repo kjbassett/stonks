@@ -7,27 +7,6 @@ from typing import Union
 
 _log = logging.getLogger("prediction.genetic_algorithm")
 
-# Organisms per generation. Every gene from create/load_model onward runs in the
-# parent process, so branches share the dataset objects by reference rather than
-# copying them; the marginal cost per organism is its model, optimizer state and
-# the two deepcopy checkpoints train_numerical_model keeps. Measured at 433 MB of
-# VRAM for the largest architecture this search space can select, so 8 organisms
-# use ~3.5 GB of the 16 GB card. natural_selection also needs at least 4 members
-# for its 50% survival rate to mean anything.
-POPULATION_SIZE = 8
-# Generations of selection and reproduction.
-GENERATIONS = 4
-# Maximum epochs for the main (NLL) training phase; early stopping usually ends it sooner.
-MAX_EPOCHS = 20
-# Train batches between validation passes.
-BATCHES_BEFORE_VALIDATION = 250
-# Batches sampled per validation pass. The test loader is shuffled when this is
-# set, so each pass sees a fresh random subset and the reported loss carries a
-# sampling error of roughly sqrt(2/N). At batch_size 64 that is ~2.5% for 50
-# batches and ~1.4% for 150 — worth the extra forward passes because this value
-# drives both best-checkpoint selection and early stopping, and noise there means
-# selecting checkpoints that are only randomly better.
-VAL_BATCHES = 150
 from stonks.src.plot import plot_training
 from src.data_access.dao_manager import dao_manager
 from src.prediction.dataset import NON_FEATURE_COLS, create_datasets
@@ -50,6 +29,47 @@ from src.prediction.pipeline_components import (
 )
 from src.trading.trading_engine import train_trading_policy, apply_trading_policy
 from webrock.decorator import plugin
+
+# Chronological split. The holdout (1 - TRAIN_FRACTION) is divided again: the
+# first EARLY_STOPPING_SHARE_OF_HOLDOUT becomes the test set that drives early
+# stopping, and the remainder becomes the validation set, which is never seen
+# during training or model selection.
+#
+# Weighted toward validation on purpose. Evaluating a threshold strategy needs
+# many independent periods, and with a ~24-bar target sampled hourly, adjacent
+# observations overlap almost entirely - a validation set of 35 hour buckets is
+# worth only about 1.5 independent periods. These fractions put 20% of the data
+# in validation rather than the 10% used previously.
+TRAIN_FRACTION = 0.70
+EARLY_STOPPING_SHARE_OF_HOLDOUT = 1.0 / 3.0
+
+# Organisms per generation. Every gene from create/load_model onward runs in the
+# parent process, so branches share the dataset objects by reference rather than
+# copying them; the marginal cost per organism is its model, optimizer state and
+# the two deepcopy checkpoints train_numerical_model keeps. Measured at 433 MB of
+# VRAM for the largest architecture this search space can select, so 8 organisms
+# use ~3.5 GB of the 16 GB card. natural_selection also needs at least 4 members
+# for its 50% survival rate to mean anything.
+POPULATION_SIZE = 8
+# Generations of selection and reproduction. Set to 1 deliberately: the previous
+# multi-generation run showed the best score peaking at generation 2 and then
+# declining, with between-organism spread (sigma ~ 9.5e-4) no larger than the
+# run-to-run variation of an identical genome. Selection was therefore acting on
+# noise, so extra generations cost hours and bought nothing. One generation is an
+# honest random search over POPULATION_SIZE architectures, and select_and_reproduce
+# never runs.
+GENERATIONS = 1
+# Maximum epochs for the main (NLL) training phase; early stopping usually ends it sooner.
+MAX_EPOCHS = 20
+# Train batches between validation passes.
+BATCHES_BEFORE_VALIDATION = 250
+# Batches sampled per validation pass. The test loader is shuffled when this is
+# set, so each pass sees a fresh random subset and the reported loss carries a
+# sampling error of roughly sqrt(2/N). At batch_size 64 that is ~2.5% for 50
+# batches and ~1.4% for 150 — worth the extra forward passes because this value
+# drives both best-checkpoint selection and early stopping, and noise there means
+# selecting checkpoints that are only randomly better.
+VAL_BATCHES = 150
 
 
 def _parse_log_states(value: str) -> Union[bool, int, list]:
@@ -455,7 +475,7 @@ def create_model_space(max_timestamp, min_timestamp):
             "train": {
                 "func": split_data,
                 "args": ["structured_data"],
-                "kwargs": {"split": 0.8},
+                "kwargs": {"split": TRAIN_FRACTION},
                 "outputs": ["train_data", "test_data"],
             },
         },
@@ -561,7 +581,10 @@ def create_model_space(max_timestamp, min_timestamp):
             "train": {
                 "func": create_datasets,
                 "args": ["train_data", "embedding_lookup"],
-                "kwargs": {"test_data": "test_data"},
+                "kwargs": {
+                    "test_data": "test_data",
+                    "test_split_frac": EARLY_STOPPING_SHARE_OF_HOLDOUT,
+                },
                 "outputs": ["train_dataset", "test_dataset", "validation_dataset"],
             },
             "inference": {

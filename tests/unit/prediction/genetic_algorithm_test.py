@@ -260,13 +260,19 @@ class TestModelTunerConfiguration(unittest.IsolatedAsyncioTestCase):
         # Assert
         self.assertGreaterEqual(kwargs["pop_size"], MIN_VIABLE_POPULATION)
 
-    async def test_more_than_one_generation_is_requested(self):
-        # Arrange - selection and reproduction only happen between generations,
-        # so a single generation is a random search, not an evolutionary one.
+    async def test_generations_is_passed_explicitly(self):
+        # Arrange - this previously asserted more than one generation, on the
+        # assumption that selection was worth its runtime. Measurement showed
+        # otherwise: the best score peaked at generation 2 then declined, and the
+        # spread between organisms was no larger than the run-to-run variation of
+        # an identical genome, so selection was acting on noise. What still needs
+        # guarding is that the value is passed rather than left to ezmt's default,
+        # which is how the goal inversion went unnoticed.
         # Act
         kwargs = await self._captured_tuner_kwargs()
         # Assert
-        self.assertGreater(kwargs["generations"], 1)
+        self.assertIn("generations", kwargs)
+        self.assertGreaterEqual(kwargs["generations"], 1)
 
 
 if __name__ == "__main__":
