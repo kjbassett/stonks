@@ -9,6 +9,15 @@ from src.data_access.db.async_database import AsyncDatabase
 
 _log = logging.getLogger("data_access.data_compiler")
 
+# A bar where high == low has no range, so "where in the range did it close"
+# is undefined - close sits at both extremes. 0.5 is the neutral midpoint.
+# Filling it matters more than it looks: these are only ~0.04% of bars, but
+# leaving them NULL puts one NaN in a 73-column row, which is under
+# filter_out_missing_data's 10% row threshold and so survives into impute,
+# where MissForest fits random forests across millions of rows to guess a
+# value that is definitionally arbitrary.
+FLAT_BAR_CLOSE_LOCATION = 0.5
+
 
 class DataCompiler(BaseDAO):
     def __init__(self, db: AsyncDatabase):
@@ -157,7 +166,8 @@ def construct_inner_query(
             "t.close",
             "CAST(t.high - t.low AS REAL) / NULLIF(t.close, 0) as range_pct",
             "CAST(t.close - t.open AS REAL) / NULLIF(t.close, 0) as body_pct",
-            "CAST(t.close - t.low AS REAL) / NULLIF(t.high - t.low, 0) as close_location",
+            f"COALESCE(CAST(t.close - t.low AS REAL) / NULLIF(t.high - t.low, 0), "
+            f"{FLAT_BAR_CLOSE_LOCATION}) as close_location",
             "CAST(t.high - MAX(t.open, t.close) AS REAL) / NULLIF(t.close, 0) as upper_wick_pct",
             "t.cv_close",
             "t.price_change",
