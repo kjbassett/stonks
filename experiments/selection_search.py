@@ -118,7 +118,9 @@ def main() -> None:
                         "wt": "yes" if weight else "no",
                         "edge_pp": diff.mean() * 100,
                         "NW_t": newey_west_t(diff, HORIZON_BARS),
-                        "p": stats.ttest_1samp(diff, 0.0).pvalue,
+                        # Naive p, shown only to contrast with NW_t: it ignores the
+                    # ~24-fold overlap and is optimistic. Trust NW_t.
+                    "naive_p": stats.ttest_1samp(diff, 0.0).pvalue,
                         "inv_edge_pp": inv.mean() * 100,
                     })
         out = pd.DataFrame(rows).sort_values("edge_pp", ascending=False)

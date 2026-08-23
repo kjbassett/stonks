@@ -68,7 +68,9 @@ def main() -> None:
                     "pp_hour": series.mean() * 100,
                     "edge_pp": diff.mean() * 100,
                     "NW_t": newey_west_t(diff, HORIZON_BARS),
-                    "p": stats.ttest_1samp(diff, 0.0).pvalue,
+                    # Naive p, shown only to contrast with NW_t: it ignores the
+                    # ~24-fold overlap and is optimistic. Trust NW_t.
+                    "naive_p": stats.ttest_1samp(diff, 0.0).pvalue,
                 })
         print(pd.DataFrame(rows).to_string(index=False, float_format=lambda v: f"{v:8.4f}"))
 
