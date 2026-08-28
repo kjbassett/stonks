@@ -310,6 +310,31 @@ class TestSearchSpace(unittest.TestCase):
             with self.subTest(gene=name):
                 self.assertEqual(len(hyperparam_space[name].options), 1)
 
+    def test_no_hyperparameter_is_shadowed_by_a_state_key(self):
+        # Arrange - ezmt resolves a gene's argument from state first and only
+        # then from hyperparameters, with no warning when both exist. A gene
+        # named like an earlier gene's output would silently receive that
+        # output -- a DataFrame where a float was meant -- and the search would
+        # be tuning a parameter that never reaches the function.
+        model_space, hyperparam_space, _ = create_model_space(0, 0)
+        state_keys = set()
+        for gene in model_space:
+            for mode in ("train", "inference"):
+                branch = gene.get(mode)
+                if branch:
+                    state_keys.update(branch.get("outputs") or [])
+
+        # Act
+        shadowed = state_keys & set(hyperparam_space)
+
+        # Assert
+        self.assertEqual(
+            shadowed, set(),
+            "These hyperparameter names are also gene outputs, so the gene "
+            "consuming them would be handed the output instead of the "
+            "hyperparameter, silently.",
+        )
+
     def test_the_trading_genes_actually_vary(self):
         # Arrange - pinning is the default posture of this search space now, so
         # it is worth stating which genes are deliberately not pinned. If these
