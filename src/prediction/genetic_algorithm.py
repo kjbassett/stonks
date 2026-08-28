@@ -1,6 +1,12 @@
 import logging
+import os
+import shutil
 import matplotlib.pyplot as plt
-from ezmt.hyperparameters import ContinuousRange, DiscreteOrdinal
+from ezmt.hyperparameters import (
+    ContinuousRange,
+    DiscreteNonOrdinal,
+    DiscreteOrdinal,
+)
 from ezmt.model_tuner import ModelTuner
 from ezmt.organism import dna2str
 from typing import Union
@@ -263,7 +269,29 @@ async def log_organism_version(model, fitness: float | None, notes: str = None) 
 
 
 def save_figure(folder, key, fig):
+    """Write a figure into an organism's folder, or copy one already written.
+
+    Must accept a path as well as a Figure. Sequential runs spill the state to
+    disk at the point the population forks, which is after the plotting genes,
+    so a figure becomes a file name there. save_figure has no matching load, so
+    it stays a string on resume -- and calling .savefig on it when the organism
+    finally saves would crash the run at its very last step.
+
+    Args:
+        folder: Destination folder.
+        key: State key the figure is stored under.
+        fig: A matplotlib Figure, or the path to one already saved.
+
+    Returns:
+        The path the figure now lives at.
+    """
     path = f"{folder}/{key}.png"
+    if isinstance(fig, str):
+        # Already saved by an earlier call, which returns a full path.
+        if os.path.abspath(fig) != os.path.abspath(path):
+            os.makedirs(folder, exist_ok=True)
+            shutil.copyfile(fig, path)
+        return path
     fig.savefig(path, bbox_inches="tight")
     plt.close(fig)
     return path

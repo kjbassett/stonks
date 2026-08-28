@@ -1,7 +1,15 @@
 """Unit tests for src/prediction/genetic_algorithm.py."""
 
+import os
+import shutil
+import tempfile
 import unittest
 from unittest.mock import AsyncMock, MagicMock, patch
+
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
 
 from ezmt.hyperparameters import ContinuousRange
 from ezmt.model_tuner import ModelTuner
@@ -10,6 +18,7 @@ from src.prediction.genetic_algorithm import (
     POPULATION_SIZE,
     create_model_space,
     run_genetic_algorithm,
+    save_figure,
 )
 
 # The gene that first builds a model. Organisms share a single DNA prefix up to
@@ -273,6 +282,71 @@ class TestModelTunerConfiguration(unittest.IsolatedAsyncioTestCase):
         # Assert
         self.assertIn("generations", kwargs)
         self.assertGreaterEqual(kwargs["generations"], 1)
+
+
+class TestSaveFigure(unittest.TestCase):
+    """save_figure has to survive being handed back its own output.
+
+    Sequential runs spill the state to disk where the population forks, which is
+    after the plotting genes, so a figure becomes a file name there. There is no
+    matching load function -- a PNG cannot be reloaded as a Figure -- so it stays
+    a string on resume, and save_figure sees a string when the organism finally
+    saves. That is the last step of a run that has already done all the work.
+    """
+
+    def setUp(self):
+        self.folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.folder, ignore_errors=True)
+
+    def _figure(self):
+        fig, ax = plt.subplots()
+        ax.plot([0, 1], [0, 1])
+        self.addCleanup(plt.close, fig)
+        return fig
+
+    def test_a_figure_is_written_to_the_folder(self):
+        # Arrange / Act
+        path = save_figure(self.folder, "chart", self._figure())
+        # Assert
+        self.assertTrue(os.path.exists(path))
+        self.assertTrue(path.endswith("chart.png"))
+
+    def test_a_path_is_copied_into_the_new_folder(self):
+        # Arrange - this is exactly what a resumed organism hands back.
+        original = save_figure(self.folder, "chart", self._figure())
+        destination = os.path.join(self.folder, "elsewhere")
+        # Act
+        path = save_figure(destination, "chart", original)
+        # Assert
+        self.assertTrue(os.path.exists(path))
+        self.assertEqual(
+            os.path.getsize(path), os.path.getsize(original),
+            "the copy must be the same image, not an empty file",
+        )
+
+    def test_saving_to_the_same_folder_twice_is_a_no_op(self):
+        # Arrange - copying a file onto itself raises SameFileError.
+        original = save_figure(self.folder, "chart", self._figure())
+        # Act
+        path = save_figure(self.folder, "chart", original)
+        # Assert
+        self.assertEqual(path, original)
+        self.assertTrue(os.path.exists(path))
+
+    def test_a_destination_folder_that_does_not_exist_yet_is_created(self):
+        # Arrange - the organism's folder is made lazily at save time.
+        original = save_figure(self.folder, "chart", self._figure())
+        destination = os.path.join(self.folder, "not", "made", "yet")
+        # Act
+        path = save_figure(destination, "chart", original)
+        # Assert
+        self.assertTrue(os.path.exists(path))
+
+    def test_a_missing_source_file_raises_rather_than_failing_silently(self):
+        # Arrange - a path pointing at nothing means the state is corrupt, and
+        # a quietly-empty PNG would hide that until someone opened it.
+        with self.assertRaises(OSError):
+            save_figure(self.folder, "chart", os.path.join(self.folder, "gone.png"))
 
 
 if __name__ == "__main__":

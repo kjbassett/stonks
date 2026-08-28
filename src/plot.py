@@ -142,6 +142,49 @@ def plot_training(predictions, train_loss_history, val_loss_history):
     return scatter_fig, pred_hist_fig, loss_fig
 
 
+def _cumulative_growth(hourly_returns):
+    """Compound a bar-by-bar return series into growth from a starting value of 1."""
+    return (1.0 + hourly_returns["hourly_return"]).cumprod()
+
+
+def plot_equity_curves(hourly_returns, naive_hourly_returns):
+    """Plot a strategy's compounded equity against the naive benchmark's.
+
+    Plotted as growth from 1 rather than raw equity so the two are comparable
+    at a glance, and because what matters is the gap between them: no selection
+    rule tested so far has beaten naive equal-weighting significantly, so a
+    rising line on its own says nothing.
+
+    Args:
+        hourly_returns: DataFrame with timestamp and hourly_return.
+        naive_hourly_returns: The same, for the naive benchmark.
+
+    Returns:
+        The matplotlib Figure.
+    """
+    fig, ax = plt.subplots(figsize=(12, 6))
+    series = [
+        (naive_hourly_returns, "Naive (hold all positive, equal weight)", "grey", 1.2),
+        (hourly_returns, "Tuned strategy", "steelblue", 1.8),
+    ]
+    for returns, label, color, width in series:
+        if returns is None or returns.empty:
+            continue
+        ax.plot(
+            pd.to_datetime(returns["timestamp"], unit="s"),
+            _cumulative_growth(returns),
+            color=color, linewidth=width, label=label,
+        )
+    ax.axhline(1.0, color="black", linewidth=0.8, linestyle=":")
+    ax.set_xlabel("Time")
+    ax.set_ylabel("Growth of 1.00")
+    ax.set_title("Realised hourly equity vs naive benchmark")
+    ax.legend()
+    ax.grid(True, alpha=0.3)
+    fig.tight_layout()
+    return fig
+
+
 if __name__ == "__main__":
     csv_path = "C:/Coding/stonks/organisms/model_19/2026-05-02_09-54-43/1877365762864_1777732560840.csv"
     df = pd.read_csv(csv_path)

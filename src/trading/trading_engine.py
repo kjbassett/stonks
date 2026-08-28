@@ -83,6 +83,7 @@ class TradingEngine:
         self._intraday_buys: defaultdict = defaultdict(int)
         self._intraday_sells: defaultdict = defaultdict(int)
         self._trade_log: list = []
+        self._equity_curve: list = []
         self._last_tick_ts: Optional[float] = None
         self._warned_pdt_blocked_stop_loss: set = set()
 
@@ -452,7 +453,9 @@ class TradingEngine:
 
         Returns
         -------
-        dict with keys: total_equity, policy, broker, fees_paid
+        dict with keys: total_equity, policy, broker, fees_paid, trade_log,
+        equity_curve. equity_curve marks each tick at its open, before that
+        tick's trades; total_equity is the value after the final tick.
         """
         if self.df is None:
             raise ValueError(
@@ -467,6 +470,7 @@ class TradingEngine:
         self._halted = False
         self._needs_liquidation = False
         self._trade_log = []
+        self._equity_curve = []
         self._last_tick_ts = None
         await self.restore_intraday_state()
 
@@ -480,6 +484,7 @@ class TradingEngine:
             positions = await self.broker.get_positions()
             prices = await self.broker.get_prices_for_positions(positions)
             equity = await self.broker.get_equity()
+            self._equity_curve.append((ts, equity))
 
             if trade_date != current_day:
                 current_day = trade_date
@@ -515,6 +520,7 @@ class TradingEngine:
             "broker": self.broker,
             "fees_paid": self.broker.get_fees_paid(),
             "trade_log": self._trade_log,
+            "equity_curve": self._equity_curve,
         }
 
     @staticmethod
@@ -592,6 +598,99 @@ def build_weighting_rule(
     return builders[weighting_rule]()
 
 
+async def backtest_policy(
+    predictions: pd.DataFrame,
+    raw_price_data: pd.DataFrame,
+    policy: StrategyPolicy,
+    rebalance_interval_hours: float = 1.0,
+    allow_intraday: bool = False,
+    max_drawdown_pct: float = 0.10,
+    stop_loss_pct: float = 0.05,
+) -> dict:
+    """Run one policy over the prediction window through a paper broker.
+
+    Shared by the tuned strategy and the naive benchmark so that fees,
+    stop-losses and PDT rules are identical on both sides of the comparison --
+    which is the whole point of running the benchmark through the engine rather
+    than computing it in pandas.
+
+    Args:
+        predictions: Rows with symbol, timestamp, close, prediction, variance.
+        raw_price_data: Prices for the broker to step through.
+        policy: The strategy to run.
+        rebalance_interval_hours: Minimum gap between rebalances.
+        allow_intraday: False blocks same-day round-trips (PDT).
+        max_drawdown_pct: Drawdown from peak that halts trading.
+        stop_loss_pct: Loss from average cost that closes a position.
+
+    Returns:
+        The engine's backtest result dict.
+    """
+    required_cols = {"symbol", "timestamp", "close", "prediction", "variance"}
+    missing = required_cols - set(predictions.columns)
+    if missing:
+        raise ValueError(f"Predictions missing required columns: {missing}")
+
+    cfg = config["trading_rules"]
+    broker = PaperBroker(
+        raw_price_data,
+        starting_cash=cfg["starting_cash"],
+        flat_fee=cfg["flat_fee"],
+        percent_fee=cfg["percent_fee"],
+    )
+    engine = TradingEngine(
+        broker,
+        policy=policy,
+        df=predictions,
+        rebalance_interval_hours=rebalance_interval_hours,
+        allow_intraday=allow_intraday,
+        max_drawdown_pct=max_drawdown_pct,
+        stop_loss_pct=stop_loss_pct,
+    )
+    return await engine.backtest()
+
+
+def to_hourly_returns(equity_curve: List[Tuple[float, float]]) -> pd.DataFrame:
+    """Convert an equity curve into the return realised over each bar.
+
+    The engine rebalances hourly and its ticks are hourly bars, so these are the
+    returns the strategy actually earns -- as opposed to the multi-bar target the
+    network is trained on.
+
+    Args:
+        equity_curve: (timestamp, equity) pairs from a backtest.
+
+    Returns:
+        DataFrame with timestamp, equity and hourly_return. Empty when the
+        curve is too short to have a return.
+    """
+    frame = pd.DataFrame(equity_curve, columns=["timestamp", "equity"])
+    if len(frame) < 2:
+        return frame.assign(hourly_return=pd.Series(dtype=float))
+    frame["hourly_return"] = frame["equity"].pct_change()
+    return frame.dropna(subset=["hourly_return"]).reset_index(drop=True)
+
+
+def score_per_day(total_equity: float, predictions: pd.DataFrame) -> float:
+    """Per-day compound return, so runs of different lengths are comparable.
+
+    Args:
+        total_equity: Equity at the end of the backtest.
+        predictions: The rows the backtest ran over, for their time span.
+
+    Returns:
+        (total_equity/starting_cash) ** (1/days) - 1, or 0.0 when undefined.
+    """
+    cumulative = total_equity / config["trading_rules"]["starting_cash"]
+    time_span_s = float(
+        predictions["timestamp"].max() - predictions["timestamp"].min()
+    )
+    calendar_days = time_span_s / (24 * 3600)
+    if calendar_days <= 1e-9 or cumulative <= 0:
+        return 0.0
+    return cumulative ** (1.0 / calendar_days) - 1.0
+
+
 async def train_trading_policy(
     predictions: pd.DataFrame,
     raw_price_data: pd.DataFrame,
@@ -607,7 +706,7 @@ async def train_trading_policy(
     weighting_rule: str = "equal",
     weighting_aggressiveness: float = 1.0,
     max_position_weight: float = 0.25,
-) -> Tuple[StrategyPolicy, float, pd.DataFrame]:
+) -> Tuple[StrategyPolicy, float, pd.DataFrame, pd.DataFrame]:
     """
     Train a trading policy via market simulation.
 
@@ -616,24 +715,11 @@ async def train_trading_policy(
 
     Returns:
         policy: StrategyPolicy (stateful, trained)
-        fitness: float — per-day compound return ((total_equity/starting_cash)^(1/days) - 1),
-            normalised by calendar days so runs of different lengths are comparable.
+        score: float — per-day compound return, see score_per_day.
         trade_log: DataFrame of filled trades with columns ts, date, symbol,
-            direction, shares, price, value, trigger — serialized as CSV by ThePickler
+            direction, shares, price, value, trigger
+        hourly_returns: DataFrame of the return realised over each bar
     """
-    required_cols = {"symbol", "timestamp", "close", "prediction", "variance"}
-    missing = required_cols - set(predictions.columns)
-    if missing:
-        raise ValueError(f"Predictions missing required columns: {missing}")
-
-    cfg = config["trading_rules"]
-    broker = PaperBroker(
-        raw_price_data,
-        starting_cash=cfg["starting_cash"],
-        flat_fee=cfg["flat_fee"],
-        percent_fee=cfg["percent_fee"],
-    )
-
     policy = StrategyPolicy(
         build_selection_rule(
             selection_rule, drop_fraction, keep_fraction, min_prediction, min_ratio
@@ -641,34 +727,50 @@ async def train_trading_policy(
         build_weighting_rule(weighting_rule, weighting_aggressiveness),
         max_position_weight=max_position_weight,
     )
-
-    engine = TradingEngine(
-        broker,
-        policy=policy,
-        df=predictions,
-        rebalance_interval_hours=rebalance_interval_hours,
-        allow_intraday=allow_intraday,
-        max_drawdown_pct=max_drawdown_pct,
-        stop_loss_pct=stop_loss_pct,
+    result = await backtest_policy(
+        predictions, raw_price_data, policy,
+        rebalance_interval_hours, allow_intraday, max_drawdown_pct, stop_loss_pct,
+    )
+    return (
+        result["policy"],
+        score_per_day(result["total_equity"], predictions),
+        pd.DataFrame(result["trade_log"]),
+        to_hourly_returns(result["equity_curve"]),
     )
 
-    result = await engine.backtest()
 
-    starting_cash = cfg["starting_cash"]
-    policy = result["policy"]
-    trade_log = pd.DataFrame(result["trade_log"])
+async def run_naive_benchmark(
+    predictions: pd.DataFrame,
+    raw_price_data: pd.DataFrame,
+    rebalance_interval_hours: float = 1.0,
+    allow_intraday: bool = False,
+    max_drawdown_pct: float = 0.10,
+    stop_loss_pct: float = 0.05,
+) -> pd.DataFrame:
+    """Backtest the naive strategy: hold everything predicted to rise, equally.
 
-    cumulative = result["total_equity"] / starting_cash
-    time_span_s = float(
-        predictions["timestamp"].max() - predictions["timestamp"].min()
+    Every selection rule tested so far was measured against this and none beat
+    it significantly, so a tuned strategy's returns mean little without it
+    alongside. Reading it off the same engine keeps the costs identical.
+
+    Args:
+        predictions: Rows with symbol, timestamp, close, prediction, variance.
+        raw_price_data: Prices for the broker to step through.
+        rebalance_interval_hours: Minimum gap between rebalances.
+        allow_intraday: False blocks same-day round-trips (PDT).
+        max_drawdown_pct: Drawdown from peak that halts trading.
+        stop_loss_pct: Loss from average cost that closes a position.
+
+    Returns:
+        naive_hourly_returns: DataFrame of the return realised over each bar.
+    """
+    result = await backtest_policy(
+        predictions,
+        raw_price_data,
+        StrategyPolicy(PositivePredictionRule(), EqualWeight()),
+        rebalance_interval_hours, allow_intraday, max_drawdown_pct, stop_loss_pct,
     )
-    calendar_days = time_span_s / (24 * 3600)
-    if calendar_days > 1e-9 and cumulative > 0:
-        daily_return = cumulative ** (1.0 / calendar_days) - 1.0
-    else:
-        daily_return = 0.0
-
-    return policy, daily_return, trade_log
+    return to_hourly_returns(result["equity_curve"])
 
 
 async def apply_trading_policy(
