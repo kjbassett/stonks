@@ -21,9 +21,20 @@ from src.prediction.genetic_algorithm import (
     save_figure,
 )
 
-# The gene that first builds a model. Organisms share a single DNA prefix up to
-# this point, so it is the boundary where the population branches.
+# The gene that first builds a model.
 MODEL_GENE_NAME = "create/load_model"
+
+# The gene that runs a tuned strategy. With the network pinned it is the only
+# gene consuming a hyperparameter that varies, so it is where the population
+# forks into one branch per organism.
+TRADING_GENE_NAME = "trading_policy"
+
+# Runs the naive baseline every strategy is compared against.
+BENCHMARK_GENE_NAME = "naive_benchmark"
+
+# Values target_offset can take. The population splits into one data pipeline
+# and one trained model per value, which is what forces the sequential run.
+TARGET_OFFSETS = 3
 
 # State keys holding whole datasets or models. Pickling any of these into a
 # subprocess copies them; sharing them by reference does not.
@@ -71,11 +82,15 @@ def _large_arguments(branch: dict) -> set:
     return {v for v in values if isinstance(v, str) and v in LARGE_STATE_KEYS}
 
 
-def _model_gene_index(model_space: list) -> int:
+def _gene_index(model_space: list, name: str) -> int:
     for i, gene in enumerate(model_space):
-        if gene["name"] == MODEL_GENE_NAME:
+        if gene["name"] == name:
             return i
-    raise AssertionError(f"{MODEL_GENE_NAME} gene not found in model space")
+    raise AssertionError(f"{name} gene not found in model space")
+
+
+def _model_gene_index(model_space: list) -> int:
+    return _gene_index(model_space, MODEL_GENE_NAME)
 
 
 class TestOrganismBranchingMemory(unittest.TestCase):
@@ -87,6 +102,12 @@ class TestOrganismBranchingMemory(unittest.TestCase):
     objects by reference. That only holds while genes run in the parent process:
     a gene dispatched to the ProcessPoolExecutor has its arguments pickled, which
     gives every branch its own physical copy.
+
+    These assume a process pool, via has_pool=True below. The GA now runs
+    sequentially, where there is no pool and nothing is pickled at all, so what
+    they describe is the concurrent path -- still reachable, since sequential
+    defaults to off in ezmt. They stay because that path must not silently rot,
+    but they are not what the production run does.
     """
 
     def test_genes_after_the_branch_point_never_pickle_large_objects(self):
@@ -134,14 +155,22 @@ class TestOrganismBranchingMemory(unittest.TestCase):
 
 
 class TestPopulationBranching(unittest.TestCase):
-    """Where the population forks decides how often the data pipeline runs.
+    """Where the population forks decides what the run costs.
+
+    ezmt shares a gene's result between organisms whose DNA renders identically
+    up to it, so the fork points are what turn a population into work. With the
+    network pinned there are exactly two: target_offset at the very first gene,
+    and the trading genes at the very last.
 
     Built through a real ModelTuner rather than a hand-rolled stand-in, because
     the substitution of hyperparameters into the cache key happens inside ezmt
     and is exactly the part worth checking.
     """
 
-    def _branch_counts(self) -> list:
+    def _branch_counts(self, pop_size: int = 60) -> list:
+        # A bigger population than the run uses: these assertions are about what
+        # the configuration permits, and a small sample could miss a value of
+        # target_offset by chance and look more shared than it is.
         model_space, hyperparam_space, save_load_funcs = create_model_space(0, 0)
         tuner = ModelTuner(
             model_space,
@@ -150,7 +179,7 @@ class TestPopulationBranching(unittest.TestCase):
             None,
             "target",
             generations=1,
-            pop_size=POPULATION_SIZE,
+            pop_size=pop_size,
             goal="max",
         )
         tuner.populate_init("branching_probe")
@@ -159,30 +188,67 @@ class TestPopulationBranching(unittest.TestCase):
             for i in range(len(tuner.model_space))
         ]
 
-    def test_data_pipeline_runs_once_for_the_whole_population(self):
-        # Arrange - genes before the model gene are the expensive shared ones.
-        # They must render identically across organisms, which is why every
-        # hyperparameter they consume is pinned to a single discrete value.
+    def test_the_pipeline_runs_once_per_target_offset_and_no_more(self):
+        # Arrange - every gene from load_data through training is expensive and
+        # is shared by everything with the same target_offset. If any other early
+        # hyperparameter came unpinned, these counts would climb and the run
+        # would train more models than it has horizons to compare.
         model_space, _, _ = create_model_space(0, 0)
-        branch_index = _model_gene_index(model_space)
+        trading_index = _gene_index(model_space, TRADING_GENE_NAME)
 
         # Act
         counts = self._branch_counts()
 
         # Assert
-        self.assertEqual(counts[:branch_index], [1] * branch_index)
+        self.assertEqual(
+            counts[:trading_index], [TARGET_OFFSETS] * trading_index,
+            "Every gene before trading_policy should have exactly one branch per "
+            "target_offset. More means an early hyperparameter is unpinned and "
+            "the data pipeline is being re-run for it.",
+        )
 
-    def test_population_forks_once_it_reaches_the_model(self):
-        # Arrange - if this collapses to 1, organisms share one cached result and
-        # only the first ever trains, so the search silently does nothing.
+    def test_the_population_forks_at_the_trading_gene(self):
+        # Arrange - if this collapses to the number of target_offsets, organisms
+        # share one cached result and only three strategies are ever backtested,
+        # so the search silently does nothing.
         model_space, _, _ = create_model_space(0, 0)
-        branch_index = _model_gene_index(model_space)
+        trading_index = _gene_index(model_space, TRADING_GENE_NAME)
 
         # Act
         counts = self._branch_counts()
 
         # Assert
-        self.assertGreater(counts[branch_index], 1)
+        self.assertGreater(counts[trading_index], counts[trading_index - 1])
+
+    def test_the_network_no_longer_forks_the_population(self):
+        # Arrange - the architecture search is finished and its genes are pinned.
+        # An unpinned one would cost a full training run per organism for a
+        # question already answered.
+        model_space, _, _ = create_model_space(0, 0)
+        model_index = _model_gene_index(model_space)
+
+        # Act
+        counts = self._branch_counts()
+
+        # Assert
+        self.assertEqual(counts[model_index], TARGET_OFFSETS)
+
+    def test_the_benchmark_runs_once_per_target_offset(self):
+        # Arrange - the naive benchmark consuming no trading hyperparameter is
+        # not on its own enough to make it shared: ezmt shares a gene only when
+        # every preceding gene renders identically too. This is what makes
+        # "it costs one backtest per branch, not one per organism" checkable
+        # rather than a comment that quietly stops being true.
+        model_space, _, _ = create_model_space(0, 0)
+        benchmark_index = _gene_index(model_space, BENCHMARK_GENE_NAME)
+        trading_index = _gene_index(model_space, TRADING_GENE_NAME)
+
+        # Act
+        counts = self._branch_counts()
+
+        # Assert
+        self.assertLess(benchmark_index, trading_index)
+        self.assertEqual(counts[benchmark_index], TARGET_OFFSETS)
 
 
 class TestSearchSpace(unittest.TestCase):
@@ -202,13 +268,15 @@ class TestSearchSpace(unittest.TestCase):
                     first_use[value] = i
         return first_use
 
-    def test_no_continuous_hyperparameter_is_consumed_before_the_model_gene(self):
+    def test_no_continuous_hyperparameter_is_consumed_before_the_trading_gene(self):
         # Arrange - ezmt keys its per-gene cache on dna2str(), which stringifies
         # raw float values, and ContinuousRange.sample() is unrounded. A
         # continuous gene consumed early gives every organism a unique cache key
-        # and forces the whole data pipeline to re-run per organism.
+        # and forces the whole data pipeline to re-run per organism. The trading
+        # gene is last, so a continuous value there costs nothing beyond the
+        # backtest it was meant to fork.
         model_space, hyperparam_space, _ = create_model_space(0, 0)
-        branch_index = _model_gene_index(model_space)
+        trading_index = _gene_index(model_space, TRADING_GENE_NAME)
         continuous = {
             name
             for name, hp in hyperparam_space.items()
@@ -217,25 +285,42 @@ class TestSearchSpace(unittest.TestCase):
 
         # Act
         first_use = self._first_use_by_hyperparameter(model_space, continuous)
-        too_early = {n: i for n, i in first_use.items() if i < branch_index}
+        too_early = {n: i for n, i in first_use.items() if i < trading_index}
 
         # Assert
         self.assertEqual(too_early, {})
 
-    def test_every_subnet_depth_allows_zero(self):
-        # Arrange - without 0 in the range, "no subnet" cannot compete and the
-        # search cannot answer whether the subnetworks are worth their parameters.
+    def test_every_network_gene_is_pinned(self):
+        # Arrange - this used to assert 0 was reachable for each subnet depth, so
+        # "no subnet" could compete. That question is answered: only the numeric
+        # subnet earned its parameters. What matters now is the opposite -- an
+        # unpinned network gene would spend a full training run per organism
+        # re-asking it, and would fork the population before the trading genes
+        # ever get a chance to.
         _, hyperparam_space, _ = create_model_space(0, 0)
-        subnet_depth_genes = [
-            "numeric_subnet_n_layers",
-            "text_subnet_n_layers",
-            "y_subnet_n_layers",
-            "uncertainty_subnet_n_layers",
+        network_genes = [
+            "n_hidden_layers", "hidden_dim", "dropout_rate", "learning_rate",
+            "numeric_subnet_n_layers", "numeric_subnet_width_mult",
+            "text_subnet_n_layers", "text_subnet_width_mult",
+            "y_subnet_n_layers", "y_subnet_width_mult",
+            "uncertainty_subnet_n_layers", "uncertainty_subnet_width_mult",
         ]
         # Act / Assert
-        for name in subnet_depth_genes:
+        for name in network_genes:
             with self.subTest(gene=name):
-                self.assertIn(0, hyperparam_space[name].options)
+                self.assertEqual(len(hyperparam_space[name].options), 1)
+
+    def test_the_trading_genes_actually_vary(self):
+        # Arrange - pinning is the default posture of this search space now, so
+        # it is worth stating which genes are deliberately not pinned. If these
+        # collapsed to one option the run would backtest one strategy twelve
+        # times and report it as a search.
+        _, hyperparam_space, _ = create_model_space(0, 0)
+        varying = ["target_offset", "selection_rule", "weighting_rule"]
+        # Act / Assert
+        for name in varying:
+            with self.subTest(gene=name):
+                self.assertGreater(len(hyperparam_space[name].options), 1)
 
 
 class TestModelTunerConfiguration(unittest.IsolatedAsyncioTestCase):
@@ -268,6 +353,25 @@ class TestModelTunerConfiguration(unittest.IsolatedAsyncioTestCase):
         kwargs = await self._captured_tuner_kwargs()
         # Assert
         self.assertGreaterEqual(kwargs["pop_size"], MIN_VIABLE_POPULATION)
+
+    async def test_the_tuner_runs_sequentially(self):
+        # Arrange - target_offset is open, so the population forks into three
+        # data pipelines and three trained models. Concurrently that is roughly
+        # three times a single pipeline's memory, against 18 GB free; the run
+        # would die partway through with everything it had computed still in RAM.
+        # Act
+        kwargs = await self._captured_tuner_kwargs()
+        # Assert
+        self.assertTrue(kwargs["sequential"])
+
+    async def test_losing_organisms_are_kept(self):
+        # Arrange - the point of this run is comparing three target_offsets and
+        # twelve strategies, so the losers' scores and equity charts are the
+        # output. Keeping only the winner would throw the answer away.
+        # Act
+        kwargs = await self._captured_tuner_kwargs()
+        # Assert
+        self.assertEqual(kwargs["save_organisms"], "all")
 
     async def test_generations_is_passed_explicitly(self):
         # Arrange - this previously asserted more than one generation, on the

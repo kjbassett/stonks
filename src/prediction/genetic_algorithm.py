@@ -13,7 +13,7 @@ from typing import Union
 
 _log = logging.getLogger("prediction.genetic_algorithm")
 
-from stonks.src.plot import plot_training
+from stonks.src.plot import plot_equity_curves, plot_training
 from src.data_access.dao_manager import dao_manager
 from src.prediction.dataset import NON_FEATURE_COLS, create_datasets
 from src.prediction.nn_model import create_model, train_model, load_model, infer
@@ -35,7 +35,11 @@ from src.prediction.pipeline_components import (
     save_embedding_lookup,
     load_embedding_lookup,
 )
-from src.trading.trading_engine import train_trading_policy, apply_trading_policy
+from src.trading.trading_engine import (
+    apply_trading_policy,
+    run_naive_benchmark,
+    train_trading_policy,
+)
 from webrock.decorator import plugin
 
 # Chronological split. The holdout (1 - TRAIN_FRACTION) is divided again: the
@@ -51,22 +55,18 @@ from webrock.decorator import plugin
 TRAIN_FRACTION = 0.70
 EARLY_STOPPING_SHARE_OF_HOLDOUT = 1.0 / 3.0
 
-# Organisms per generation. Every gene from create/load_model onward runs in the
-# parent process, so branches share the dataset objects by reference rather than
-# copying them; the marginal cost per organism is its model, optimizer state and
-# the two deepcopy checkpoints train_numerical_model keeps. Measured at 433 MB of
-# VRAM for the largest architecture this search space can select, so 8 organisms
-# use ~3.5 GB of the 16 GB card. natural_selection also needs at least 4 members
-# for its 50% survival rate to mean anything.
-POPULATION_SIZE = 8
-# Generations of selection and reproduction. Set to 1 deliberately: the previous
-# multi-generation run showed the best score peaking at generation 2 and then
-# declining, with between-organism spread (sigma ~ 9.5e-4) no larger than the
-# run-to-run variation of an identical genome. Selection was therefore acting on
-# noise, so extra generations cost hours and bought nothing. One generation is an
-# honest random search over POPULATION_SIZE architectures, and select_and_reproduce
-# never runs.
-GENERATIONS = 1
+# Organisms per generation. With the network pinned, organisms fork only at the
+# last gene, so each extra one costs a single backtest against predictions that
+# are already computed — not a model, not a data pipeline. 12 buys wider coverage
+# of the trading search space for minutes rather than hours. natural_selection
+# also needs at least 4 members for its 50% survival rate to mean anything.
+POPULATION_SIZE = 12
+# Generations of selection and reproduction. Back to 2 now that it is affordable:
+# ezmt keeps its cached DNA prefixes between generations when the fold does not
+# change, so generation 2 resumes every branch from disk and costs 12 backtests
+# rather than 3 more trainings. It was set to 1 when a generation meant retraining
+# the whole population and selection was demonstrably acting on noise.
+GENERATIONS = 2
 # Maximum epochs for the main (NLL) training phase; early stopping usually ends it sooner.
 MAX_EPOCHS = 20
 # Train batches between validation passes.
@@ -109,6 +109,7 @@ async def run_genetic_algorithm(
     log_states: str = "false",
     organisms_dir: str = "H:/organisms",
     notes: str = None,
+    save_organisms: str = "all",
 ):
     # define possible choices for all hyperparameters
     model_space, hyperparam_space, save_load_funcs = create_model_space(
@@ -131,9 +132,20 @@ async def run_genetic_algorithm(
         pop_size=POPULATION_SIZE,
         goal="max",
         directory=organisms_dir,
+        # target_offset is open, so the population forks into three data
+        # pipelines and three trained models. Those will not fit in memory
+        # together; sequential mode runs one organism at a time and spills the
+        # prefix they share to disk. It also drops the process pool, so the
+        # mid-pipeline genes stop pickling the whole state into a subprocess.
+        sequential=True,
+        temp_directory=f"{organisms_dir}/.ezmt_tmp",
+        # This run exists to compare three target_offsets and twelve strategies,
+        # so the losing organisms' scores and equity charts are the output, not
+        # debris.
+        save_organisms=save_organisms,
     )
+    # ModelTuner.run saves the winning organism itself, on both paths.
     model = await mt.run(run_name, log_states=_parse_log_states(log_states))
-    model.save()
     # ModelTuner.score_fitness populates both model.score and model.fitness.
     await log_organism_version(model, fitness=model.fitness, notes=notes)
 
@@ -324,8 +336,14 @@ def create_model_space(max_timestamp, min_timestamp):
         "news_history_threshold": DiscreteOrdinal(
             [24 * 60 * 60]  # [5 * 24 * 60 * 60]
         ),  # The oldest a news article could be
+        # The one early gene deliberately left open, and the reason the tuner runs
+        # sequentially. The network is trained on this horizon but the engine
+        # rebalances hourly, and the prediction only ranks the next bar
+        # (Spearman +0.019, t=2.13; noise by bar 3) — so the horizon it is trained
+        # on may simply be the wrong one. Forking here means three data pipelines
+        # and three trained models, which will not fit in memory at once.
         "target_offset": DiscreteOrdinal(
-            [24]  # How far in the future we are predicting. "next_close" is an option
+            [1, 3, 24]  # How far in the future we are predicting. "next_close" is an option
         ),
         "include_close_ratio": DiscreteOrdinal(
             [True]  # [True, False]
@@ -342,23 +360,25 @@ def create_model_space(max_timestamp, min_timestamp):
         "max_one_hot_categories": DiscreteOrdinal(
             [20]
         ),  # maximum number of categories/columns will be created per original column when one-hot encoding
-        # --- Late genes: consumed at create/load_model and train/predict, the last
-        # two steps of the pipeline. Everything before them stays a single shared
-        # DNA prefix, so opening these up costs one model + optimizer state per
-        # branch rather than a full duplicate of the data pipeline.
+        # --- Network genes, all pinned to the best organism found by the
+        # architecture search (H:/organisms/holdout_180d/2026-08-22_12-22-38).
+        # Searching network shape is finished: between-organism spread was no
+        # larger than the run-to-run variation of an identical genome, so the
+        # remaining uncertainty is in how predictions become trades, not in the
+        # network. Pinning these puts the whole search budget on the trading genes
+        # and lets organisms sharing a target_offset share one trained model.
         "n_hidden_layers": DiscreteOrdinal(
-            [2, 3, 4, 6, 8, 12]
+            [4]  # [2, 3, 4, 6, 8, 12]
         ),  # number of hidden layers in NN (1 projection + n-1 residual blocks)
         "hidden_dim": DiscreteOrdinal(
-            [250, 500, 750]  # [100, 1000]
+            [750]  # [250, 500, 750]
         ),  # number of nodes per hidden layer
-        "dropout_rate": ContinuousRange(
-            0.0, 0.15
-        ),  # chance of dropout per dropout layer in NN. Kept low because depth
-        # multiplies it: at p=0.3 over 15 layers only 0.7^15 = 0.5% of a unit's
-        # path survives end to end, which is erasure rather than regularisation.
-        "learning_rate": ContinuousRange(1e-4, 3e-3),  # 1e-5 was compensating for a
-        # network that could not propagate gradient; LayerNorm removes that need.
+        "dropout_rate": DiscreteOrdinal(
+            [0.09547474062579094]  # ContinuousRange(0.0, 0.15)
+        ),  # chance of dropout per dropout layer in NN
+        "learning_rate": DiscreteOrdinal(
+            [0.0015489031575686926]  # ContinuousRange(1e-4, 3e-3)
+        ),
         # PINNED-EARLY GENE (filter_out_missing_data) — see news_history_threshold.
         "missing_data_%_threshold": DiscreteOrdinal(
             [0.1]  # [0.05, 0.2]
@@ -382,28 +402,22 @@ def create_model_space(max_timestamp, min_timestamp):
             [1.0]  # [1.0, 1.5, 2.0]
         ),  # loss weight when target is negative but prediction is positive (buying a loser)
         # --- Pre-trunk subnetworks (0 layers = passthrough) ---
-        # 0 is included in every depth so "no subnet" competes on equal footing —
-        # that comparison is the only thing that answers whether the subnetworks
-        # earn their parameters.
-        "numeric_subnet_n_layers": DiscreteOrdinal([0, 1, 2, 3]),
-        "numeric_subnet_width_mult": ContinuousRange(
-            0.25, 2.0
+        # Pinned with the rest of the network. The search already answered whether
+        # they earn their parameters: only the numeric subnet survived, at 2
+        # layers. The three width_mults below sit on 0-layer subnets, so they are
+        # inert — kept at their winning values so the DNA string stays readable
+        # against the organism this was pinned from.
+        "numeric_subnet_n_layers": DiscreteOrdinal([2]),  # [0, 1, 2, 3]
+        "numeric_subnet_width_mult": DiscreteOrdinal(
+            [0.4859177492876533]  # ContinuousRange(0.25, 2.0)
         ),  # numeric subnet hidden width as a multiple of its own input dim
-        "text_subnet_n_layers": DiscreteOrdinal([0, 1, 2, 3]),
-        "text_subnet_width_mult": ContinuousRange(
-            0.25, 2.0
-        ),  # text subnet hidden width as a multiple of text_input_dim. text_input_dim
-        # is 384 against roughly 50 numeric features, so the embeddings dominate the
-        # trunk input by raw dimension; a multiplier below 1.0 is what rebalances it.
+        "text_subnet_n_layers": DiscreteOrdinal([0]),  # [0, 1, 2, 3]
+        "text_subnet_width_mult": DiscreteOrdinal([0.29356384717877554]),
         # --- Post-trunk heads (0 layers = bare nn.Linear) ---
-        "y_subnet_n_layers": DiscreteOrdinal([0, 1, 2]),
-        "y_subnet_width_mult": ContinuousRange(
-            0.25, 2.0
-        ),  # y-subnet hidden width as a multiple of hidden_dim
-        "uncertainty_subnet_n_layers": DiscreteOrdinal([0, 1, 2]),
-        "uncertainty_subnet_width_mult": ContinuousRange(
-            0.25, 2.0
-        ),  # uncertainty-subnet hidden width as a multiple of hidden_dim
+        "y_subnet_n_layers": DiscreteOrdinal([0]),  # [0, 1, 2]
+        "y_subnet_width_mult": DiscreteOrdinal([0.586804164172872]),
+        "uncertainty_subnet_n_layers": DiscreteOrdinal([0]),  # [0, 1, 2]
+        "uncertainty_subnet_width_mult": DiscreteOrdinal([1.9210181583660828]),
         # --- Two-phase (mean warm-up) training ---
         "warmup_max_epochs": DiscreteOrdinal(
             [10]  # [0, 3, 5, 8]
@@ -411,6 +425,28 @@ def create_model_space(max_timestamp, min_timestamp):
         # Warm-up ends adaptively (via warmup_patience) whenever MSE plateaus,
         # not necessarily after running this many epochs.
         "warmup_patience": DiscreteOrdinal([10]),  # [3, 5, 8]
+        # --- Trading genes. All consumed by trading_policy, the last gene, so
+        # every organism sharing a target_offset shares one trained model and
+        # forks only here: one extra organism costs one extra backtest.
+        # ContinuousRange is safe this late for the same reason — an unrounded
+        # float in the DNA string only splits the cache at the final gene.
+        # Names checked against the state keys these genes see (policy, score,
+        # trade_log, predictions, raw_price_data): ezmt resolves an argument from
+        # state before hyperparameters, so a collision would silently shadow the
+        # gene with a DataFrame.
+        "selection_rule": DiscreteNonOrdinal(
+            ["positive", "drop_worst", "top_fraction",
+             "absolute_threshold", "information_ratio"]
+        ),
+        "drop_fraction": ContinuousRange(0.0, 0.75),  # for drop_worst
+        "keep_fraction": ContinuousRange(0.05, 1.0),  # for top_fraction
+        "min_prediction": ContinuousRange(0.0, 0.02),  # for absolute_threshold
+        "min_ratio": ContinuousRange(0.0, 0.05),  # for information_ratio
+        "weighting_rule": DiscreteNonOrdinal(
+            ["equal", "proportional", "inverse_variance"]
+        ),
+        "weighting_aggressiveness": ContinuousRange(0.5, 3.0),  # for proportional
+        "max_position_weight": ContinuousRange(0.02, 0.25),
     }
     save_load_funcs = {
         # Without an explicit handler ThePickler pickles each embedding array
@@ -424,6 +460,7 @@ def create_model_space(max_timestamp, min_timestamp):
         "scatter_figure": {"save": save_figure},
         "pred_hist_figure": {"save": save_figure},
         "loss_history_figure": {"save": save_figure},
+        "trading_figure": {"save": save_figure},
     }
     model_space = [
         {
@@ -794,11 +831,26 @@ def create_model_space(max_timestamp, min_timestamp):
                 "run_in_parent_process": True,
             },
         },
-        # {
-        #     "name": "score_placeholder",
-        #     "func": lambda x: 1,
-        #     "outputs": "score"
-        # }
+        # Placed before trading_policy on purpose: it consumes no trading
+        # hyperparameter, so it renders identically for every organism sharing a
+        # target_offset and runs once per branch rather than once per organism.
+        # That is a property of this configuration, not of the gene — ezmt shares
+        # a gene only when every preceding gene renders identically too, which is
+        # what test_the_benchmark_runs_once_per_target_offset pins down.
+        {
+            "name": "naive_benchmark",
+            "train": {
+                "func": run_naive_benchmark,
+                "args": ["validation_predictions", "raw_price_data"],
+                "kwargs": {
+                    "rebalance_interval_hours": 1,
+                    "allow_intraday": False,
+                    "stop_loss_pct": 0.1,
+                },
+                "outputs": ["naive_hourly_returns"],
+                "run_in_parent_process": True,
+            },
+        },
         {
             "name": "trading_policy",
             "train": {
@@ -808,14 +860,31 @@ def create_model_space(max_timestamp, min_timestamp):
                     "rebalance_interval_hours": 1,
                     "allow_intraday":False,
                     "stop_loss_pct": 0.1,
+                    "selection_rule": "selection_rule",
+                    "drop_fraction": "drop_fraction",
+                    "keep_fraction": "keep_fraction",
+                    "min_prediction": "min_prediction",
+                    "min_ratio": "min_ratio",
+                    "weighting_rule": "weighting_rule",
+                    "weighting_aggressiveness": "weighting_aggressiveness",
+                    "max_position_weight": "max_position_weight",
                 },
-                "outputs": ["policy", "score", "trade_log"],
+                "outputs": ["policy", "score", "trade_log", "hourly_returns"],
                 "run_in_parent_process": True,
             },
             "inference": {
                 "func": apply_trading_policy,
                 "args": ["predictions", "policy"],
                 "outputs": ["recommendations"],
+                "run_in_parent_process": True,
+            },
+        },
+        {
+            "name": "plot_trading",
+            "train": {
+                "func": plot_equity_curves,
+                "args": ["hourly_returns", "naive_hourly_returns"],
+                "outputs": ["trading_figure"],
                 "run_in_parent_process": True,
             },
         },
