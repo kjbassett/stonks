@@ -1,4 +1,4 @@
-"""Unit tests for the equity curve, hourly returns and naive benchmark.
+"""Unit tests for the equity curve, bar returns and naive benchmark.
 
 Kept apart from trading_engine_test.py, which covers the safety guardrails.
 """
@@ -19,7 +19,7 @@ from src.trading.trading_engine import (
     backtest_policy,
     run_naive_benchmark,
     score_per_day,
-    to_hourly_returns,
+    to_bar_returns,
     train_trading_policy,
 )
 
@@ -58,42 +58,42 @@ def make_predictions(prices, predictions_by_symbol):
     return frame
 
 
-class TestToHourlyReturns(unittest.TestCase):
+class TestToBarReturns(unittest.TestCase):
 
     def test_returns_are_the_bar_over_bar_change(self):
         # Arrange
         curve = [(0, 100.0), (HOUR, 110.0), (2 * HOUR, 99.0)]
         # Act
-        returns = to_hourly_returns(curve)
+        returns = to_bar_returns(curve)
         # Assert
-        np.testing.assert_allclose(returns["hourly_return"], [0.1, -0.1])
+        np.testing.assert_allclose(returns["bar_return"], [0.1, -0.1])
 
     def test_the_first_bar_is_dropped_because_it_has_no_predecessor(self):
         # Arrange
         curve = [(0, 100.0), (HOUR, 110.0)]
         # Act
-        returns = to_hourly_returns(curve)
+        returns = to_bar_returns(curve)
         # Assert
         self.assertEqual(list(returns["timestamp"]), [HOUR])
 
     def test_a_single_point_yields_no_returns(self):
         # Arrange - a backtest over one tick has no realised return to report.
-        returns = to_hourly_returns([(0, 100.0)])
+        returns = to_bar_returns([(0, 100.0)])
         # Assert
-        self.assertTrue(returns["hourly_return"].isna().all())
+        self.assertTrue(returns["bar_return"].isna().all())
 
     def test_an_empty_curve_yields_an_empty_frame(self):
         # Arrange - a halted run can produce no ticks at all.
-        returns = to_hourly_returns([])
+        returns = to_bar_returns([])
         # Assert
         self.assertTrue(returns.empty)
-        self.assertIn("hourly_return", returns.columns)
+        self.assertIn("bar_return", returns.columns)
 
     def test_flat_equity_reports_zero_rather_than_nothing(self):
         # Arrange - holding cash is a result, not missing data.
-        returns = to_hourly_returns([(0, 100.0), (HOUR, 100.0)])
+        returns = to_bar_returns([(0, 100.0), (HOUR, 100.0)])
         # Assert
-        np.testing.assert_allclose(returns["hourly_return"], [0.0])
+        np.testing.assert_allclose(returns["bar_return"], [0.0])
 
 
 class TestScorePerDay(unittest.TestCase):
@@ -103,34 +103,77 @@ class TestScorePerDay(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def _predictions_spanning(self, days):
-        return pd.DataFrame({"timestamp": [0, days * 24 * HOUR]})
+    def _spanning(self, days, curve_days=None):
+        """Predictions and an equity curve, both starting at t=0.
+
+        curve_days defaults to matching the predictions; pass a larger value to
+        model the real case, where the broker steps through a price history that
+        outlasts the predictions.
+        """
+        predictions = pd.DataFrame({"timestamp": [0, days * 24 * HOUR]})
+        end = (curve_days if curve_days is not None else days) * 24 * HOUR
+        return predictions, [(0, STARTING_CASH), (end, STARTING_CASH)]
 
     def test_a_gain_compounds_down_to_a_per_day_rate(self):
         # Arrange - 21% over two days is 10% per day compounded.
-        predictions = self._predictions_spanning(2)
+        predictions, curve = self._spanning(2)
         # Act
-        score = score_per_day(STARTING_CASH * 1.21, predictions)
+        score = score_per_day(STARTING_CASH * 1.21, predictions, curve)
         # Assert
         self.assertAlmostEqual(score, 0.10, places=6)
 
+    def test_the_exposure_window_runs_to_the_end_of_the_backtest(self):
+        # Arrange - the broker steps through its whole price history while
+        # rebalancing only happens where predictions exist. The curve therefore
+        # starts before the first prediction and ends after the last, and the
+        # period actually at risk is first-prediction to end-of-curve: here a
+        # quarter-day in, running two days. Dividing by the prediction span
+        # alone put a 10-day gain in the exponent of a 4-hour window: 38811.
+        quarter_day = 0.25 * 24 * HOUR
+        predictions = pd.DataFrame({"timestamp": [quarter_day, 0.5 * 24 * HOUR]})
+        curve = [(0, STARTING_CASH), (quarter_day + 2 * 24 * HOUR, STARTING_CASH)]
+        # Act - 21% earned over those two days
+        score = score_per_day(STARTING_CASH * 1.21, predictions, curve)
+        # Assert
+        self.assertAlmostEqual(score, 0.10, places=6)
+
+    def test_a_short_prediction_window_no_longer_explodes_the_score(self):
+        # Arrange - the smoke run's shape: predictions covering four hours near
+        # the end of a ten-day backtest, and a modest gain. Under the old
+        # denominator this returned a five-figure score.
+        predictions = pd.DataFrame({"timestamp": [10.0 * 24 * HOUR, 10.1667 * 24 * HOUR]})
+        curve = [(0, STARTING_CASH), (10.26 * 24 * HOUR, STARTING_CASH)]
+        # Act
+        score = score_per_day(STARTING_CASH * 1.05, predictions, curve)
+        # Assert - 5% over a quarter of a day is still a large daily rate, but a
+        # rate rather than a five-figure artefact
+        self.assertLess(score, 1.0)
+
     def test_breaking_even_scores_zero(self):
-        score = score_per_day(STARTING_CASH, self._predictions_spanning(5))
-        self.assertAlmostEqual(score, 0.0)
+        predictions, curve = self._spanning(5)
+        self.assertAlmostEqual(score_per_day(STARTING_CASH, predictions, curve), 0.0)
 
     def test_a_loss_scores_negative(self):
-        score = score_per_day(STARTING_CASH * 0.5, self._predictions_spanning(5))
-        self.assertLess(score, 0.0)
+        predictions, curve = self._spanning(5)
+        self.assertLess(score_per_day(STARTING_CASH * 0.5, predictions, curve), 0.0)
 
     def test_a_zero_length_window_scores_zero_rather_than_dividing_by_zero(self):
-        # Arrange - one timestamp means max == min.
+        # Arrange - the curve ends where the first prediction is.
         predictions = pd.DataFrame({"timestamp": [0, 0]})
         # Act / Assert
-        self.assertEqual(score_per_day(STARTING_CASH * 2, predictions), 0.0)
+        self.assertEqual(
+            score_per_day(STARTING_CASH * 2, predictions, [(0, STARTING_CASH)]), 0.0
+        )
+
+    def test_an_empty_equity_curve_scores_zero(self):
+        # Arrange - a run halted before its first tick has nothing to measure.
+        predictions, _ = self._spanning(5)
+        self.assertEqual(score_per_day(STARTING_CASH * 2, predictions, []), 0.0)
 
     def test_a_wiped_out_account_scores_zero_rather_than_raising(self):
         # Arrange - a fractional power of a non-positive number is undefined.
-        self.assertEqual(score_per_day(0.0, self._predictions_spanning(5)), 0.0)
+        predictions, curve = self._spanning(5)
+        self.assertEqual(score_per_day(0.0, predictions, curve), 0.0)
 
 
 class TestBacktestPolicy(unittest.IsolatedAsyncioTestCase):
@@ -204,14 +247,14 @@ class TestTrainTradingPolicy(unittest.IsolatedAsyncioTestCase):
             rebalance_interval_hours=1.0, allow_intraday=True, **kwargs
         )
 
-    async def test_it_reports_hourly_returns_alongside_the_score(self):
+    async def test_it_reports_bar_returns_alongside_the_score(self):
         # Arrange - the score is a per-day summary; the run is judged on the
-        # hourly returns it actually realised.
-        policy, score, trade_log, hourly = await self._train()
+        # bar returns it actually realised.
+        policy, score, trade_log, bars = await self._train()
         # Assert
-        self.assertIsInstance(hourly, pd.DataFrame)
-        self.assertIn("hourly_return", hourly.columns)
-        self.assertFalse(hourly.empty)
+        self.assertIsInstance(bars, pd.DataFrame)
+        self.assertIn("bar_return", bars.columns)
+        self.assertFalse(bars.empty)
 
     async def test_the_named_selection_rule_is_the_one_that_runs(self):
         # Arrange - the whole point of the genes is that they reach the policy.
@@ -256,9 +299,9 @@ class TestNaiveBenchmark(unittest.IsolatedAsyncioTestCase):
             rebalance_interval_hours=1.0, allow_intraday=True,
         )
 
-    async def test_it_reports_hourly_returns(self):
+    async def test_it_reports_bar_returns(self):
         returns = await self._naive()
-        self.assertIn("hourly_return", returns.columns)
+        self.assertIn("bar_return", returns.columns)
         self.assertFalse(returns.empty)
 
     async def test_it_matches_running_the_naive_policy_by_hand(self):
@@ -273,7 +316,7 @@ class TestNaiveBenchmark(unittest.IsolatedAsyncioTestCase):
         returns = await self._naive()
         # Assert
         np.testing.assert_allclose(
-            returns["hourly_return"], by_hand[3]["hourly_return"]
+            returns["bar_return"], by_hand[3]["bar_return"]
         )
 
     async def test_it_differs_from_a_concentrated_strategy(self):
@@ -288,7 +331,7 @@ class TestNaiveBenchmark(unittest.IsolatedAsyncioTestCase):
         returns = await self._naive()
         # Assert
         self.assertFalse(
-            np.allclose(returns["hourly_return"], concentrated[3]["hourly_return"])
+            np.allclose(returns["bar_return"], concentrated[3]["bar_return"])
         )
 
 

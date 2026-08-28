@@ -335,6 +335,35 @@ class TestSearchSpace(unittest.TestCase):
             "hyperparameter, silently.",
         )
 
+    def test_close_is_never_clipped(self):
+        # Arrange - clipping is irreversible, and "close" is the price the
+        # backtest trades at. NON_FEATURE_COLS keeps it out of x_cols so the
+        # network never sees it, which means winsorising it buys nothing and
+        # costs correctness: it capped BRK.A at the pooled p99 of ~$852 while
+        # raw_price_data, snapshotted in load_data before this gene, kept the
+        # real $760,782. The engine bought at one and marked at the other,
+        # turning $543 into $485,000 and scoring 38811 per day.
+        #
+        # scale_data is deliberately not checked: unscale_data reverses it.
+        model_space, _, _ = create_model_space(0, 0)
+        gene = model_space[_gene_index(model_space, "clip_values")]
+
+        # Act / Assert
+        for mode in ("train", "inference"):
+            with self.subTest(mode=mode):
+                ignored = gene[mode]["kwargs"]["ignore_cols"]
+                self.assertIn("close", ignored)
+
+    def test_the_price_column_is_not_a_model_feature(self):
+        # Arrange - the reasoning above only holds while close stays metadata.
+        # If it ever became a feature, excluding it from clipping would start
+        # feeding the network unwinsorised prices spanning six orders of
+        # magnitude, and this test should fail rather than let that pass.
+        from src.prediction.dataset import NON_FEATURE_COLS as non_features
+
+        # Act / Assert
+        self.assertIn("close", non_features)
+
     def test_the_trading_genes_actually_vary(self):
         # Arrange - pinning is the default posture of this search space now, so
         # it is worth stating which genes are deliberately not pinned. If these

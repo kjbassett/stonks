@@ -19,7 +19,7 @@ def make_returns(values):
         {
             "timestamp": [(i + 1) * HOUR for i in range(len(values))],
             "equity": np.cumprod([1.0 + v for v in values]) * 100_000,
-            "hourly_return": values,
+            "bar_return": values,
         }
     )
 

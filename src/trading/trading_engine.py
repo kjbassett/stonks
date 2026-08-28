@@ -650,42 +650,59 @@ async def backtest_policy(
     return await engine.backtest()
 
 
-def to_hourly_returns(equity_curve: List[Tuple[float, float]]) -> pd.DataFrame:
+def to_bar_returns(equity_curve: List[Tuple[float, float]]) -> pd.DataFrame:
     """Convert an equity curve into the return realised over each bar.
 
-    The engine rebalances hourly and its ticks are hourly bars, so these are the
-    returns the strategy actually earns -- as opposed to the multi-bar target the
-    network is trained on.
+    A bar is one broker tick -- 60 seconds against the current price data, not an
+    hour, even though rebalancing is throttled to hourly. Compounded growth is
+    the same at any resolution, so the chart and the score do not care; the name
+    does, because a series labelled hourly would be read as 24 points per day.
+
+    These are the returns the strategy actually earns, as opposed to the
+    multi-bar target the network is trained on.
 
     Args:
         equity_curve: (timestamp, equity) pairs from a backtest.
 
     Returns:
-        DataFrame with timestamp, equity and hourly_return. Empty when the
-        curve is too short to have a return.
+        DataFrame with timestamp, equity and bar_return. Empty when the curve is
+        too short to have a return.
     """
     frame = pd.DataFrame(equity_curve, columns=["timestamp", "equity"])
     if len(frame) < 2:
-        return frame.assign(hourly_return=pd.Series(dtype=float))
-    frame["hourly_return"] = frame["equity"].pct_change()
-    return frame.dropna(subset=["hourly_return"]).reset_index(drop=True)
+        return frame.assign(bar_return=pd.Series(dtype=float))
+    frame["bar_return"] = frame["equity"].pct_change()
+    return frame.dropna(subset=["bar_return"]).reset_index(drop=True)
 
 
-def score_per_day(total_equity: float, predictions: pd.DataFrame) -> float:
+def score_per_day(
+    total_equity: float,
+    predictions: pd.DataFrame,
+    equity_curve: List[Tuple[float, float]],
+) -> float:
     """Per-day compound return, so runs of different lengths are comparable.
+
+    Measured over the period the strategy was actually exposed: from the first
+    bar it could trade on to the end of the backtest. The broker steps through
+    its whole price history, which starts long before the validation predictions
+    do, while rebalancing can only happen where a prediction exists -- so neither
+    span is right on its own. Dividing by the prediction span alone put a
+    10-day gain in the exponent of a 4-hour window and returned 38811.
 
     Args:
         total_equity: Equity at the end of the backtest.
-        predictions: The rows the backtest ran over, for their time span.
+        predictions: The rows the backtest could rebalance on.
+        equity_curve: (timestamp, equity) pairs from the backtest.
 
     Returns:
         (total_equity/starting_cash) ** (1/days) - 1, or 0.0 when undefined.
     """
     cumulative = total_equity / config["trading_rules"]["starting_cash"]
-    time_span_s = float(
-        predictions["timestamp"].max() - predictions["timestamp"].min()
-    )
-    calendar_days = time_span_s / (24 * 3600)
+    if not equity_curve or predictions.empty:
+        return 0.0
+    first_tradeable = float(predictions["timestamp"].min())
+    end = float(equity_curve[-1][0])
+    calendar_days = (end - first_tradeable) / (24 * 3600)
     if calendar_days <= 1e-9 or cumulative <= 0:
         return 0.0
     return cumulative ** (1.0 / calendar_days) - 1.0
@@ -718,7 +735,7 @@ async def train_trading_policy(
         score: float — per-day compound return, see score_per_day.
         trade_log: DataFrame of filled trades with columns ts, date, symbol,
             direction, shares, price, value, trigger
-        hourly_returns: DataFrame of the return realised over each bar
+        bar_returns: DataFrame of the return realised over each bar
     """
     policy = StrategyPolicy(
         build_selection_rule(
@@ -733,9 +750,9 @@ async def train_trading_policy(
     )
     return (
         result["policy"],
-        score_per_day(result["total_equity"], predictions),
+        score_per_day(result["total_equity"], predictions, result["equity_curve"]),
         pd.DataFrame(result["trade_log"]),
-        to_hourly_returns(result["equity_curve"]),
+        to_bar_returns(result["equity_curve"]),
     )
 
 
@@ -762,7 +779,7 @@ async def run_naive_benchmark(
         stop_loss_pct: Loss from average cost that closes a position.
 
     Returns:
-        naive_hourly_returns: DataFrame of the return realised over each bar.
+        naive_bar_returns: DataFrame of the return realised over each bar.
     """
     result = await backtest_policy(
         predictions,
@@ -770,7 +787,7 @@ async def run_naive_benchmark(
         StrategyPolicy(PositivePredictionRule(), EqualWeight()),
         rebalance_interval_hours, allow_intraday, max_drawdown_pct, stop_loss_pct,
     )
-    return to_hourly_returns(result["equity_curve"])
+    return to_bar_returns(result["equity_curve"])
 
 
 async def apply_trading_policy(

@@ -142,12 +142,12 @@ def plot_training(predictions, train_loss_history, val_loss_history):
     return scatter_fig, pred_hist_fig, loss_fig
 
 
-def _cumulative_growth(hourly_returns):
+def _cumulative_growth(bar_returns):
     """Compound a bar-by-bar return series into growth from a starting value of 1."""
-    return (1.0 + hourly_returns["hourly_return"]).cumprod()
+    return (1.0 + bar_returns["bar_return"]).cumprod()
 
 
-def plot_equity_curves(hourly_returns, naive_hourly_returns):
+def plot_equity_curves(bar_returns, naive_bar_returns):
     """Plot a strategy's compounded equity against the naive benchmark's.
 
     Plotted as growth from 1 rather than raw equity so the two are comparable
@@ -156,16 +156,16 @@ def plot_equity_curves(hourly_returns, naive_hourly_returns):
     rising line on its own says nothing.
 
     Args:
-        hourly_returns: DataFrame with timestamp and hourly_return.
-        naive_hourly_returns: The same, for the naive benchmark.
+        bar_returns: DataFrame with timestamp and bar_return.
+        naive_bar_returns: The same, for the naive benchmark.
 
     Returns:
         The matplotlib Figure.
     """
     fig, ax = plt.subplots(figsize=(12, 6))
     series = [
-        (naive_hourly_returns, "Naive (hold all positive, equal weight)", "grey", 1.2),
-        (hourly_returns, "Tuned strategy", "steelblue", 1.8),
+        (naive_bar_returns, "Naive (hold all positive, equal weight)", "grey", 1.2),
+        (bar_returns, "Tuned strategy", "steelblue", 1.8),
     ]
     for returns, label, color, width in series:
         if returns is None or returns.empty:

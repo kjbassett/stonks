@@ -558,12 +558,23 @@ def create_model_space(max_timestamp, min_timestamp):
         },
         {
             "name": "clip_values",
+            # "close" is excluded because clipping it is irreversible and it is
+            # not a model feature. NON_FEATURE_COLS keeps it out of x_cols, so
+            # the network never sees it; it is carried only so unscale_data and
+            # the trading engine have a price. Winsorising it to the pooled p99
+            # capped BRK.A at $852 against its real $760,782, while
+            # raw_price_data - snapshotted in load_data before this gene - kept
+            # the true value. The backtest then bought at the capped price and
+            # marked at the real one, turning $543 into $485,000 on one position.
+            # scale_data may still transform it: unscale_data reverses that.
             "train": {
                 "func": clip_values,
                 "args": ["train_data"],
                 "kwargs": {
                     "test_df": "test_data",
-                    "ignore_cols": ["symbol", "timestamp", "hour_cos", "hour_sin"],
+                    "ignore_cols": [
+                        "symbol", "timestamp", "hour_cos", "hour_sin", "close",
+                    ],
                 },
                 "outputs": ["train_data", "test_data", "column_limits"],
             },
@@ -571,7 +582,9 @@ def create_model_space(max_timestamp, min_timestamp):
                 "func": clip_values,
                 "args": ["structured_data"],
                 "kwargs": {
-                    "ignore_cols": ["symbol", "timestamp", "hour_cos", "hour_sin"],
+                    "ignore_cols": [
+                        "symbol", "timestamp", "hour_cos", "hour_sin", "close",
+                    ],
                     "column_limits": "column_limits",
                 },
                 "outputs": ["structured_data", "_", "column_limits"],
@@ -851,7 +864,7 @@ def create_model_space(max_timestamp, min_timestamp):
                     "allow_intraday": False,
                     "stop_loss_pct": 0.1,
                 },
-                "outputs": ["naive_hourly_returns"],
+                "outputs": ["naive_bar_returns"],
                 "run_in_parent_process": True,
             },
         },
@@ -873,7 +886,7 @@ def create_model_space(max_timestamp, min_timestamp):
                     "weighting_aggressiveness": "weighting_aggressiveness",
                     "max_position_weight": "max_position_weight",
                 },
-                "outputs": ["policy", "score", "trade_log", "hourly_returns"],
+                "outputs": ["policy", "score", "trade_log", "bar_returns"],
                 "run_in_parent_process": True,
             },
             "inference": {
@@ -887,7 +900,7 @@ def create_model_space(max_timestamp, min_timestamp):
             "name": "plot_trading",
             "train": {
                 "func": plot_equity_curves,
-                "args": ["hourly_returns", "naive_hourly_returns"],
+                "args": ["bar_returns", "naive_bar_returns"],
                 "outputs": ["trading_figure"],
                 "run_in_parent_process": True,
             },
