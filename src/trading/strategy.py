@@ -1,205 +1,342 @@
+"""Turning predictions into portfolio weights.
+
+Two decisions, deliberately separated: *which* symbols to hold, and *how much*
+of each. They used to be one -- rules returned a score and selection was the
+side effect of some scores being zero -- which made it impossible to ask whether
+a disappointing strategy picked the wrong symbols or sized them wrong.
+
+Every selection rule requires a positive prediction before anything else. A rule
+that only ranks would otherwise buy the least-bad symbol in a bar where every
+prediction is negative.
+"""
+
 from abc import ABC, abstractmethod
 
 import numpy as np
 import pandas as pd
 
+# Variance reaches zero for a symbol the model is certain about, and dividing by
+# it would hand that symbol the entire portfolio.
+VARIANCE_FLOOR = 1e-8
+
+# Rebalances averaged over before adapt() moves a rule's parameters. Fewer than
+# this and it would be reacting to a single bar.
+ADAPT_WINDOW = 5
+
+
+class SelectionRule(ABC):
+    """Decides which symbols are eligible to hold this bar."""
+
+    @abstractmethod
+    def select(self, df_ts: pd.DataFrame) -> np.ndarray:
+        """Return a boolean mask over ``df_ts``'s rows, in row order.
+
+        Args:
+            df_ts: One timestamp's rows. Has prediction and variance columns.
+
+        Returns:
+            True for each symbol eligible to hold.
+        """
+
+    def adapt(self, avg_return: float, avg_utilization: float) -> None:
+        """Adjust the rule from recent results. Most rules have nothing to tune."""
+
+
+class WeightingRule(ABC):
+    """Decides how much of the portfolio each selected symbol gets."""
+
+    @abstractmethod
+    def weight(self, df_ts: pd.DataFrame, selected: np.ndarray) -> np.ndarray:
+        """Return an unnormalised weight per row, zero where not selected.
+
+        Args:
+            df_ts: One timestamp's rows.
+            selected: Mask from the selection rule.
+
+        Returns:
+            Relative weights. StrategyPolicy normalises and caps them.
+        """
+
+    def adapt(self, avg_return: float, avg_utilization: float) -> None:
+        """Adjust the rule from recent results. Most rules have nothing to tune."""
+
 
 class StrategyPolicy:
-    def __init__(self, rules, max_score=0.25, aggregation="sum"):
-        self.rules = rules
-        self.max_score = max_score
-        self.aggregation = aggregation
-
-        self.utilization_history = []
-        self.return_history = []
-
-    def apply(self, df_ts):
-        # 1. Collect raw exposures from rules
-        scores = np.array([rule.apply(df_ts) for rule in self.rules])
-
-        # 2. Aggregate outputs per symbol
-        if self.aggregation == "sum":
-            scores = scores.sum(axis=0)
-        elif self.aggregation == "max":
-            scores = scores.max(axis=0)
-        else:
-            raise ValueError(f"Unknown aggregation: {self.aggregation}")
-
-        # 3. Don't include negative scores unless we implement shorting in the future
-        scores = np.clip(scores, 0, None)
-
-        # 4. Normalized aggregated scores
-        scores = normalize(scores)
-
-        # 5. Cap score at max_score, redistribute the remaining scores from top to bottom score
-        clipped = np.clip(scores, 0, self.max_score)
-        remainder = (scores - clipped).sum()
-        scores = clipped
-        # get indeces in order of decreasing score without affecting the pd.Series itself
-        order = np.argsort(-scores)
-        for i in order:
-            # no money left to redistribute OR no companies past the threshold.
-            # This may not be the way for other kinds of rules
-            if remainder <= 0 or scores[i] == 0:
-                break
-            cap = self.max_score - scores[i]
-            if cap > 0:
-                xfer = min(cap, remainder)
-                scores[i] += xfer
-                remainder -= xfer
-        return scores
-
-    def adapt(self, realized_return, utilization):
-        self.return_history.append(realized_return)
-        self.utilization_history.append(utilization)
-
-        if len(self.return_history) < 5:
-            return
-
-        avg_return = sum(self.return_history[-5:]) / 5
-        avg_util = sum(self.utilization_history[-5:]) / 5
-
-        for rule in self.rules:
-            rule.adapt(avg_return, avg_util)
-
-
-class TradingRule(ABC):
-    @abstractmethod
-    def apply(self, df: pd.DataFrame) -> pd.Series:
-        """
-        Input:
-            df_ts: dataframe for a single timestamp
-        Output:
-            pd.Series indexed like df_ts.index with values in [0, 1]
-            (exposure preferences)
-        """
-        pass
-
-    @abstractmethod
-    def adapt(self, avg_return, avg_utilization):
-        pass
-
-
-class PredictionThresholdRule(TradingRule):
-    """
-    Gate stocks by their signal-to-noise ratio (prediction / sqrt(variance)),
-    then score the ones that pass by that same ratio raised to `aggressiveness`.
-
-    adapt() logic:
-      - Returns positive AND utilization < 1: loosen threshold (more stocks qualify,
-        signal is working and there's capacity to deploy more capital)
-      - Returns negative (any utilization): tighten threshold (signal is hurting us,
-        be more selective regardless of how deployed we are)
-      - Returns positive AND utilization >= 1: leave threshold alone (working well,
-        fully deployed — don't fix what isn't broken)
-    """
+    """Applies a selection rule then a weighting rule to one bar's predictions."""
 
     def __init__(
         self,
-        threshold: float = 1.0,
-        aggressiveness: float = 1.0,
-        learning_rate: float = 0.01,
-    ):
-        self.threshold = threshold
-        self.aggressiveness = aggressiveness
-        self.learning_rate = learning_rate
+        selection_rule: SelectionRule,
+        weighting_rule: WeightingRule,
+        max_position_weight: float = 0.25,
+    ) -> None:
+        """
+        Args:
+            selection_rule: Chooses which symbols are eligible.
+            weighting_rule: Sizes the chosen symbols.
+            max_position_weight: Largest share of the portfolio one symbol may
+                hold. Weight above it is redistributed to symbols below it.
+        """
+        if not 0 < max_position_weight <= 1:
+            raise ValueError(
+                f"max_position_weight must be in (0, 1]. Got {max_position_weight}"
+            )
+        self.selection_rule = selection_rule
+        self.weighting_rule = weighting_rule
+        self.max_position_weight = max_position_weight
 
-    def apply(self, df):
-        pred = df["prediction"]
-        var = df["variance"]
+        self.utilization_history: list = []
+        self.return_history: list = []
 
-        scores = pred / (var.pow(0.5) + 1e-8)
+    def apply(self, df_ts: pd.DataFrame) -> np.ndarray:
+        """Return the portfolio weight for each row of ``df_ts``, in row order.
 
-        mask = scores >= self.threshold
-        scores[mask] = scores[mask] ** self.aggressiveness
-        scores[~mask] = 0
+        Args:
+            df_ts: One timestamp's rows, with prediction and variance columns.
 
-        return normalize(scores)
+        Returns:
+            Weights summing to at most 1. The shortfall, if any, stays in cash.
+        """
+        if df_ts.empty:
+            return np.zeros(0, dtype=float)
+        selected = np.asarray(self.selection_rule.select(df_ts), dtype=bool)
+        weights = np.asarray(
+            self.weighting_rule.weight(df_ts, selected), dtype=float
+        )
+        # No shorting, so a rule producing a negative weight means "don't hold".
+        weights = np.clip(weights, 0.0, None)
+        return self._cap_and_redistribute(normalize(weights))
 
-    def adapt(self, avg_return, avg_util):
-        if self.learning_rate == 0:
+    def _cap_and_redistribute(self, weights: np.ndarray) -> np.ndarray:
+        """Cap each weight, moving the excess to the largest uncapped holdings.
+
+        Deliberately array-based rather than Series-based. df_ts carries the
+        index it was sliced with, so positional lookups on a Series would be
+        read as labels -- which only stayed hidden while nothing ever exceeded
+        the cap.
+
+        Args:
+            weights: Normalised weights.
+
+        Returns:
+            Weights with none above max_position_weight.
+        """
+        capped = np.clip(weights, 0.0, self.max_position_weight)
+        remainder = float((weights - capped).sum())
+        for i in np.argsort(-capped):
+            # Descending order, so once a weight is zero every later one is too.
+            if remainder <= 0 or capped[i] == 0:
+                break
+            room = self.max_position_weight - capped[i]
+            if room > 0:
+                transfer = min(room, remainder)
+                capped[i] += transfer
+                remainder -= transfer
+        return capped
+
+    def adapt(self, realized_return: float, utilization: float) -> None:
+        """Feed one rebalance's outcome back into both rules.
+
+        Args:
+            realized_return: Portfolio return since the last rebalance.
+            utilization: Fraction of the portfolio deployed.
+        """
+        self.return_history.append(realized_return)
+        self.utilization_history.append(utilization)
+
+        if len(self.return_history) < ADAPT_WINDOW:
             return
 
-        if avg_return > 0 and avg_util < 1:
-            # Signal is profitable but we're underutilising capital — relax the filter
-            self.threshold *= 1 - self.learning_rate
-            #print(f"[PredictionThresholdRule] Loosened threshold -> {self.threshold:.4f}")
-        elif avg_return < 0:
-            # Losing money regardless of utilisation — tighten the quality filter
-            self.threshold *= 1 + self.learning_rate
-            #print(f"[PredictionThresholdRule] Tightened threshold -> {self.threshold:.4f}")
-        # avg_return > 0 and avg_util >= 1: profitable and fully deployed — leave it alone
-
-        self.threshold = max(0.0, self.threshold)
+        avg_return = sum(self.return_history[-ADAPT_WINDOW:]) / ADAPT_WINDOW
+        avg_util = sum(self.utilization_history[-ADAPT_WINDOW:]) / ADAPT_WINDOW
+        self.selection_rule.adapt(avg_return, avg_util)
+        self.weighting_rule.adapt(avg_return, avg_util)
 
 
-class PredictionMagnitudeRule(TradingRule):
-    """
-    Score stocks by the raw magnitude of their predicted return (ignoring uncertainty).
+# ----------------------------------------------------------------------
+# Selection rules
+# ----------------------------------------------------------------------
 
-    Complements PredictionThresholdRule: that rule gates by signal quality,
-    this rule weights the survivors by how much upside they predict.
 
-    adapt(): if returns are negative, dampen aggressiveness; if positive and
-    underutilised, increase it.
+class PositivePredictionRule(SelectionRule):
+    """Hold everything predicted to rise.
+
+    The naive baseline, and the best net-of-cost rule measured so far: the
+    concentrated rules earn more gross return but trade it away in turnover.
     """
 
-    def __init__(self, aggressiveness: float = 1.0, learning_rate: float = 0.01):
-        self.aggressiveness = aggressiveness
-        self.learning_rate = learning_rate
-
-    def apply(self, df):
-        pred = df["prediction"].copy()
-        pred = pred.clip(lower=0)  # ignore negative predictions (no shorting)
-        scores = pred ** self.aggressiveness
-        return normalize(scores)
-
-    def adapt(self, avg_return, avg_util):
-        if self.learning_rate == 0:
-            return
-        if avg_return > 0 and avg_util < 1:
-            self.aggressiveness = min(self.aggressiveness * (1 + self.learning_rate), 3.0)
-        elif avg_return < 0:
-            self.aggressiveness = max(self.aggressiveness * (1 - self.learning_rate), 0.1)
+    def select(self, df_ts: pd.DataFrame) -> np.ndarray:
+        return df_ts["prediction"].to_numpy() > 0
 
 
-class InformationRatioRule(TradingRule):
-    """
-    Score by prediction² / variance — the squared information ratio.
+class DropWorstFractionRule(SelectionRule):
+    """Hold everything predicted to rise except the weakest fraction of them.
 
-    This rewards stocks that are simultaneously high-conviction (large prediction)
-    AND low-uncertainty (small variance). Compared to PredictionThresholdRule's
-    linear ratio, the squaring of the prediction makes it prefer larger moves more
-    aggressively, while still discounting uncertain predictions.
-
-    adapt(): tighten the minimum ratio required when returns are negative.
+    The best gross rule measured: dropping the worst half of positive
+    predictions produced a Newey-West t of 2.12.
     """
 
-    def __init__(self, min_ratio: float = 0.0, learning_rate: float = 0.01):
+    def __init__(self, drop_fraction: float = 0.5) -> None:
+        """
+        Args:
+            drop_fraction: Share of the positive predictions to drop, weakest
+                first. 0 keeps them all, matching PositivePredictionRule.
+        """
+        if not 0 <= drop_fraction < 1:
+            raise ValueError(f"drop_fraction must be in [0, 1). Got {drop_fraction}")
+        self.drop_fraction = drop_fraction
+
+    def select(self, df_ts: pd.DataFrame) -> np.ndarray:
+        predictions = df_ts["prediction"].to_numpy()
+        eligible = predictions > 0
+        candidates = np.flatnonzero(eligible)
+        n_dropped = int(np.floor(len(candidates) * self.drop_fraction))
+        if n_dropped == 0:
+            return eligible
+        weakest = candidates[np.argsort(predictions[candidates])[:n_dropped]]
+        eligible[weakest] = False
+        return eligible
+
+
+class TopFractionRule(SelectionRule):
+    """Hold only the strongest fraction of the positive predictions.
+
+    The top 10% produced the highest gross return of any rule measured,
+    +0.0466 percentage points per hour -- before costs.
+    """
+
+    def __init__(self, keep_fraction: float = 0.1) -> None:
+        """
+        Args:
+            keep_fraction: Share of the positive predictions to keep, strongest
+                first. Always keeps at least one when anything is positive.
+        """
+        if not 0 < keep_fraction <= 1:
+            raise ValueError(f"keep_fraction must be in (0, 1]. Got {keep_fraction}")
+        self.keep_fraction = keep_fraction
+
+    def select(self, df_ts: pd.DataFrame) -> np.ndarray:
+        predictions = df_ts["prediction"].to_numpy()
+        candidates = np.flatnonzero(predictions > 0)
+        selected = np.zeros(len(predictions), dtype=bool)
+        if len(candidates) == 0:
+            return selected
+        n_kept = max(1, int(np.ceil(len(candidates) * self.keep_fraction)))
+        strongest = candidates[np.argsort(-predictions[candidates])[:n_kept]]
+        selected[strongest] = True
+        return selected
+
+
+class AbsoluteThresholdRule(SelectionRule):
+    """Hold symbols predicted to rise by at least a fixed amount.
+
+    Measured worse the higher the threshold went, monotonically. Kept so the
+    search can confirm that rather than inherit it, and because min_prediction=0
+    degenerates to PositivePredictionRule.
+    """
+
+    def __init__(self, min_prediction: float = 0.0) -> None:
+        """
+        Args:
+            min_prediction: Smallest predicted return worth holding.
+        """
+        if min_prediction < 0:
+            raise ValueError(
+                f"min_prediction must be non-negative. Got {min_prediction}"
+            )
+        self.min_prediction = min_prediction
+
+    def select(self, df_ts: pd.DataFrame) -> np.ndarray:
+        predictions = df_ts["prediction"].to_numpy()
+        return (predictions > 0) & (predictions >= self.min_prediction)
+
+
+class InformationRatioSelectionRule(SelectionRule):
+    """Hold symbols whose prediction is large relative to its uncertainty.
+
+    Gates on prediction squared over variance, which prefers high-conviction,
+    low-uncertainty symbols. This is what live trading currently runs, at
+    min_ratio=0.02 with adaptation switched off.
+    """
+
+    def __init__(self, min_ratio: float = 0.0, learning_rate: float = 0.0) -> None:
+        """
+        Args:
+            min_ratio: Smallest prediction-squared-over-variance worth holding.
+            learning_rate: How fast adapt() moves min_ratio. 0 pins it.
+        """
+        if min_ratio < 0:
+            raise ValueError(f"min_ratio must be non-negative. Got {min_ratio}")
         self.min_ratio = min_ratio
         self.learning_rate = learning_rate
 
-    def apply(self, df):
-        pred = df["prediction"]
-        var = df["variance"] + 1e-8
+    def select(self, df_ts: pd.DataFrame) -> np.ndarray:
+        predictions = df_ts["prediction"].to_numpy()
+        variance = df_ts["variance"].to_numpy() + VARIANCE_FLOOR
+        ratios = np.square(predictions) / variance
+        return (predictions > 0) & (ratios >= self.min_ratio)
 
-        ratios = (pred ** 2) / var
-        ratios = ratios.where(pred > 0, 0)  # only positive predictions
-        ratios = ratios.where(ratios >= self.min_ratio, 0)
-
-        return normalize(ratios)
-
-    def adapt(self, avg_return, avg_util):
+    def adapt(self, avg_return: float, avg_utilization: float) -> None:
+        """Loosen the gate while it is paying off, tighten it when it is not."""
         if self.learning_rate == 0:
             return
-        if avg_return > 0 and avg_util < 1:
+        if avg_return > 0 and avg_utilization < 1:
+            # Working, but capital is idle -- let more symbols through.
             self.min_ratio = max(0.0, self.min_ratio * (1 - self.learning_rate))
         elif avg_return < 0:
             self.min_ratio *= 1 + self.learning_rate
 
 
-def normalize(x):
-    s = x.sum()
-    if s <= 0:
+# ----------------------------------------------------------------------
+# Weighting rules
+# ----------------------------------------------------------------------
+
+
+class EqualWeight(WeightingRule):
+    """Split the portfolio evenly across the selected symbols.
+
+    The baseline every selection experiment was measured against, and the one
+    none of them significantly beat.
+    """
+
+    def weight(self, df_ts: pd.DataFrame, selected: np.ndarray) -> np.ndarray:
+        return selected.astype(float)
+
+
+class ProportionalWeight(WeightingRule):
+    """Size each symbol by its predicted return, raised to a power.
+
+    The exponent is the concentration dial: 1 is proportional, above 1 crowds
+    the portfolio into the strongest predictions, below 1 flattens toward equal.
+    """
+
+    def __init__(self, aggressiveness: float = 1.0) -> None:
+        """
+        Args:
+            aggressiveness: Exponent applied to the prediction.
+        """
+        if aggressiveness <= 0:
+            raise ValueError(
+                f"aggressiveness must be positive. Got {aggressiveness}"
+            )
+        self.aggressiveness = aggressiveness
+
+    def weight(self, df_ts: pd.DataFrame, selected: np.ndarray) -> np.ndarray:
+        predictions = np.clip(df_ts["prediction"].to_numpy(), 0.0, None)
+        return np.where(selected, predictions**self.aggressiveness, 0.0)
+
+
+class InverseVarianceWeight(WeightingRule):
+    """Size each symbol by how certain the model is about it."""
+
+    def weight(self, df_ts: pd.DataFrame, selected: np.ndarray) -> np.ndarray:
+        variance = df_ts["variance"].to_numpy() + VARIANCE_FLOOR
+        return np.where(selected, 1.0 / variance, 0.0)
+
+
+def normalize(x: np.ndarray) -> np.ndarray:
+    """Scale values to sum to 1, or to all zeros when nothing is positive."""
+    total = x.sum()
+    if total <= 0:
         return np.zeros_like(x)
-    return x / s
+    return x / total

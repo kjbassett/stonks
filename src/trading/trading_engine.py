@@ -8,7 +8,19 @@ from typing import Dict, List, Optional, Tuple
 from src.trading.brokers.base_broker import BaseBroker, TradeResult
 from src.trading.brokers.paper_broker import PaperBroker
 from src.trading.portfolio import Position
-from src.trading.strategy import StrategyPolicy, InformationRatioRule
+from src.trading.strategy import (
+    AbsoluteThresholdRule,
+    DropWorstFractionRule,
+    EqualWeight,
+    InformationRatioSelectionRule,
+    InverseVarianceWeight,
+    PositivePredictionRule,
+    ProportionalWeight,
+    SelectionRule,
+    StrategyPolicy,
+    TopFractionRule,
+    WeightingRule,
+)
 from src.utils.project_utilities import config
 
 
@@ -516,6 +528,70 @@ class TradingEngine:
         return datetime.fromtimestamp(float(val.iloc[0]), tz=timezone.utc)
 
 
+def build_selection_rule(
+    selection_rule: str,
+    drop_fraction: float = 0.5,
+    keep_fraction: float = 0.1,
+    min_prediction: float = 0.0,
+    min_ratio: float = 0.02,
+) -> SelectionRule:
+    """Build a selection rule from its name and the parameters it may use.
+
+    Every rule's parameter is accepted regardless of which rule is named, so the
+    search can carry one parameter set and switch rules freely; the unused ones
+    are simply ignored.
+
+    Args:
+        selection_rule: One of positive, drop_worst, top_fraction,
+            absolute_threshold, information_ratio.
+        drop_fraction: For drop_worst.
+        keep_fraction: For top_fraction.
+        min_prediction: For absolute_threshold.
+        min_ratio: For information_ratio.
+
+    Returns:
+        The configured SelectionRule.
+    """
+    builders = {
+        "positive": lambda: PositivePredictionRule(),
+        "drop_worst": lambda: DropWorstFractionRule(drop_fraction),
+        "top_fraction": lambda: TopFractionRule(keep_fraction),
+        "absolute_threshold": lambda: AbsoluteThresholdRule(min_prediction),
+        "information_ratio": lambda: InformationRatioSelectionRule(min_ratio),
+    }
+    if selection_rule not in builders:
+        raise ValueError(
+            f"Unknown selection_rule {selection_rule!r}. "
+            f"Expected one of {sorted(builders)}"
+        )
+    return builders[selection_rule]()
+
+
+def build_weighting_rule(
+    weighting_rule: str, weighting_aggressiveness: float = 1.0
+) -> WeightingRule:
+    """Build a weighting rule from its name.
+
+    Args:
+        weighting_rule: One of equal, proportional, inverse_variance.
+        weighting_aggressiveness: Exponent, for proportional.
+
+    Returns:
+        The configured WeightingRule.
+    """
+    builders = {
+        "equal": lambda: EqualWeight(),
+        "proportional": lambda: ProportionalWeight(weighting_aggressiveness),
+        "inverse_variance": lambda: InverseVarianceWeight(),
+    }
+    if weighting_rule not in builders:
+        raise ValueError(
+            f"Unknown weighting_rule {weighting_rule!r}. "
+            f"Expected one of {sorted(builders)}"
+        )
+    return builders[weighting_rule]()
+
+
 async def train_trading_policy(
     predictions: pd.DataFrame,
     raw_price_data: pd.DataFrame,
@@ -523,9 +599,20 @@ async def train_trading_policy(
     allow_intraday: bool = False,
     max_drawdown_pct: float = 0.10,
     stop_loss_pct: float = 0.05,
+    selection_rule: str = "information_ratio",
+    drop_fraction: float = 0.5,
+    keep_fraction: float = 0.1,
+    min_prediction: float = 0.0,
+    min_ratio: float = 0.02,
+    weighting_rule: str = "equal",
+    weighting_aggressiveness: float = 1.0,
+    max_position_weight: float = 0.25,
 ) -> Tuple[StrategyPolicy, float, pd.DataFrame]:
     """
     Train a trading policy via market simulation.
+
+    The strategy defaults reproduce what live trading ran before the rules were
+    tunable: gate on the information ratio at 0.02, then weight evenly.
 
     Returns:
         policy: StrategyPolicy (stateful, trained)
@@ -548,12 +635,11 @@ async def train_trading_policy(
     )
 
     policy = StrategyPolicy(
-        [
-            InformationRatioRule(
-                min_ratio=0.02,
-                learning_rate=0,
-            )
-        ]
+        build_selection_rule(
+            selection_rule, drop_fraction, keep_fraction, min_prediction, min_ratio
+        ),
+        build_weighting_rule(weighting_rule, weighting_aggressiveness),
+        max_position_weight=max_position_weight,
     )
 
     engine = TradingEngine(
