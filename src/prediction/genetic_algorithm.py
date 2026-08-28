@@ -110,6 +110,9 @@ async def run_genetic_algorithm(
     organisms_dir: str = "H:/organisms",
     notes: str = None,
     save_organisms: str = "all",
+    pop_size: int = POPULATION_SIZE,
+    generations: int = GENERATIONS,
+    cleanup_temp: bool = False,
 ):
     # define possible choices for all hyperparameters
     model_space, hyperparam_space, save_load_funcs = create_model_space(
@@ -128,8 +131,8 @@ async def run_genetic_algorithm(
         save_load_funcs,
         None,
         "target",
-        generations=GENERATIONS,
-        pop_size=POPULATION_SIZE,
+        generations=generations,
+        pop_size=pop_size,
         goal="max",
         directory=organisms_dir,
         # target_offset is open, so the population forks into three data
@@ -143,6 +146,7 @@ async def run_genetic_algorithm(
         # so the losing organisms' scores and equity charts are the output, not
         # debris.
         save_organisms=save_organisms,
+        cleanup_temp=cleanup_temp,
     )
     # ModelTuner.run saves the winning organism itself, on both paths.
     model = await mt.run(run_name, log_states=_parse_log_states(log_states))
