@@ -40,11 +40,15 @@ POPULATION = 4
 # Everything the new genes are supposed to leave behind.
 EXPECTED_OUTPUTS = [
     "score",
-    "hourly_returns",
-    "naive_hourly_returns",
+    "bar_returns",
+    "naive_bar_returns",
     "trading_figure",
     "trade_log",
 ]
+
+# A per-day compound return outside this range is not a trading result, it is a
+# bug. The run that found the close-clipping problem scored 38811.
+PLAUSIBLE_SCORE = 1.0
 
 _log = logging.getLogger("smoke_sequential")
 
@@ -89,7 +93,18 @@ def report(folder: str) -> bool:
             "  (no fork this run -- every organism drew a different "
             "target_offset, so nothing was shared. Re-run to exercise resume.)"
         )
-    return not missing
+
+    # A backtest that buys at one price and marks at another prints money, and
+    # the score is where that shows up first. Checking the plumbing produced
+    # output is not the same as checking the output means anything.
+    implausible = abs(knowledge["score"]) > PLAUSIBLE_SCORE
+    if implausible:
+        print(
+            f"\nIMPLAUSIBLE: score {knowledge['score']:.4g} is a per-day compound "
+            f"return above {PLAUSIBLE_SCORE:.0%}. Check the prices the engine "
+            "trades at against raw_price_data before trusting any of this."
+        )
+    return not missing and not implausible
 
 
 async def main() -> None:
