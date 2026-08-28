@@ -1,9 +1,15 @@
 """Prove the sequential run's plumbing before spending hours on the real one.
 
-Two organisms over a short window, which is enough to exercise every part that
-is new and none of the part that is slow: the checkpoint is written and resumed
-from, the winner lands in a normal run folder with knowledge that loads, and the
-new trading outputs are all present.
+A short window, which is enough to exercise every part that is new and none of
+the part that is slow: the checkpoint is written and resumed from, the winner
+lands in a normal run folder with knowledge that loads, and the new trading
+outputs are all present.
+
+Four organisms rather than two. target_offset is drawn at random from three
+values, so two organisms agree on it a third of the time -- and when they do, the
+population never forks, no checkpoint is written, and the run would report
+success having tested none of the machinery it exists to test. Four brings that
+down to about 4%, and the report below says outright whether a fork happened.
 
 Deliberately not a unit test. The unit tests run the sequential machinery against
 stand-in genes; this runs it against the real pipeline, the real database and the
@@ -29,6 +35,7 @@ from src.prediction.genetic_algorithm import run_genetic_algorithm
 WINDOW_DAYS = 14
 RUN_NAME = "smoke_sequential"
 ORGANISMS_DIR = "H:/organisms"
+POPULATION = 4
 
 # Everything the new genes are supposed to leave behind.
 EXPECTED_OUTPUTS = [
@@ -65,8 +72,23 @@ def report(folder: str) -> bool:
     if os.path.exists(population):
         print(f"kept organisms: {sorted(os.listdir(population))}")
 
-    checkpoints = os.path.join(ORGANISMS_DIR, ".ezmt_tmp")
-    print(f"checkpoint tree present: {os.path.exists(checkpoints)}")
+    offsets = set()
+    for source in [folder] + [
+        os.path.join(population, name)
+        for name in (os.listdir(population) if os.path.exists(population) else [])
+    ]:
+        with open(os.path.join(source, "parameters.json")) as f:
+            offsets.add(json.load(f)["target_offset"])
+    print(f"target_offsets drawn: {sorted(offsets)}")
+
+    fold = os.path.join(ORGANISMS_DIR, ".ezmt_tmp", "fold_static")
+    written = sorted(os.listdir(fold)) if os.path.exists(fold) else []
+    print(f"checkpoints written: {len(written)}")
+    if len(offsets) == POPULATION and not written:
+        print(
+            "  (no fork this run -- every organism drew a different "
+            "target_offset, so nothing was shared. Re-run to exercise resume.)"
+        )
     return not missing
 
 
@@ -79,7 +101,7 @@ async def main() -> None:
             max_timestamp=0,
             log_states="false",
             organisms_dir=ORGANISMS_DIR,
-            pop_size=2,
+            pop_size=POPULATION,
             generations=1,
             save_organisms="all",
             notes="Smoke run for sequential execution. Not a result.",
