@@ -33,6 +33,8 @@ async def load_data(
     embedding_model_name: str = "all-MiniLM-L6-v2",
     symbols: Optional[List] = None,
     include_after_hours: bool = False,
+    include_market_context: bool = True,
+    include_industry_context: bool = True,
 ) -> tuple:
     """Load structured trading data and pre-computed news embeddings.
 
@@ -51,6 +53,10 @@ async def load_data(
         include_cv_volume_ratio: Include CV-of-volume lag ratios.
         keep_latest_only: Keep only the most recent row per symbol.
         embedding_model_name: Sentence-transformer model for embedding lookup.
+        include_market_context: Attach the all-market return for each bar, and
+            the company's return relative to it.
+        include_industry_context: Attach the company's IndustryOffice return for
+            each bar, and the company's return relative to it.
         include_after_hours: Whether to include after-hours rows. Defaults to
             False here (unlike DataCompiler.get_data's neutral True default)
             since we currently don't want to train/predict on after-hours data.
@@ -82,6 +88,8 @@ async def load_data(
         keep_latest_only,
         symbols=symbols,
         include_after_hours=include_after_hours,
+        include_market_context=include_market_context,
+        include_industry_context=include_industry_context,
     )
     if num_news > 0:
         news_id_cols = [c for c in structured_data.columns if _NEWS_ID_PAT.match(c)]

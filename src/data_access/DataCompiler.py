@@ -73,6 +73,17 @@ class DataCompiler(BaseDAO):
         return data
 
 
+# Rows whose target exceeds this absolute return are dropped rather than kept
+# and winsorised. The target is an n-bar forward return over unadjusted prices,
+# so a reverse split lands in it the same way it lands in a bar return -- RCON
+# prints +21,794% in a single bar in this data. clip_values would pull such a
+# row back to the 99th percentile and keep it, which still lets a corporate
+# action act as a training example. 1.0 is a 100% move over the target horizon:
+# well outside anything a model should be fitting, and rare enough that the
+# count is worth logging as a data-quality signal.
+MAX_ABS_TARGET = 1.0
+
+
 def construct_query(
     aggregation_interval: str,
     min_timestamp: int = 0,
@@ -743,6 +754,11 @@ def construct_full_query(
         conditions.append("rn_target = 1")
     if not include_after_hours:
         conditions.append("is_after_hours = 0")
+    if include_target:
+        # Belongs here for the same reason the two above do: target is computed
+        # by the inner query, and pushing a filter on it inward would remove
+        # rows the neighbouring rows' LAG features still need to be correct.
+        conditions.append(f"ABS(target) <= {MAX_ABS_TARGET}")
 
     # own / market and own / industry: the part of a move that was not the
     # market or the industry doing it. Computed here rather than in the inner
