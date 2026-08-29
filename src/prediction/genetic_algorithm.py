@@ -485,6 +485,15 @@ def create_model_space(max_timestamp, min_timestamp):
                     "include_cv_volume_ratio": "include_cv_volume_ratio",
                     "embedding_model_name": "embedding_model_name",
                     "include_after_hours": False,
+                    # Stated rather than left to the default so the logged DNA
+                    # records whether a run had market context, and pinned
+                    # rather than searched: these are consumed by the first
+                    # gene, so a DiscreteOrdinal([True, False]) would fork the
+                    # DNA prefix and double the number of data pipelines.
+                    # experiments/ablate_industry_performance.py answers the
+                    # same question in minutes on CPU.
+                    "include_market_context": True,
+                    "include_industry_context": True,
                 },
                 "outputs": ["structured_data", "embedding_lookup", "raw_price_data"],
             },
@@ -504,6 +513,15 @@ def create_model_space(max_timestamp, min_timestamp):
                     "keep_latest_only": True,
                     "embedding_model_name": "embedding_model_name",
                     "include_after_hours": False,
+                    # Stated rather than left to the default so the logged DNA
+                    # records whether a run had market context, and pinned
+                    # rather than searched: these are consumed by the first
+                    # gene, so a DiscreteOrdinal([True, False]) would fork the
+                    # DNA prefix and double the number of data pipelines.
+                    # experiments/ablate_industry_performance.py answers the
+                    # same question in minutes on CPU.
+                    "include_market_context": True,
+                    "include_industry_context": True,
                 },
                 "outputs": ["structured_data", "embedding_lookup", "raw_price_data"],
             },

@@ -1,5 +1,5 @@
 import logging
-from typing import List, Optional
+from typing import List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
@@ -535,12 +535,12 @@ MIN_CONTEXT_GROUP_SIZE = 5
 
 
 def construct_industry_performance_columns(
-    aggregation_interval,
-    max_window,
-    num_windows,
-    include_market_context=True,
-    include_industry_context=True,
-):
+    aggregation_interval: str,
+    max_window: int,
+    num_windows: int,
+    include_market_context: bool = True,
+    include_industry_context: bool = True,
+) -> Tuple[List[str], List[str]]:
     """Return (columns, joins) exposing precomputed market and industry returns.
 
     Two direct joins against IndustryPerformance, whose primary key
@@ -568,43 +568,68 @@ def construct_industry_performance_columns(
     """
     if aggregation_interval != "hour":
         return [], []
-    if not (include_market_context or include_industry_context):
-        return [], []
 
     columns, joins = [], []
-    guard = "{alias}.n_companies >= " + str(MIN_CONTEXT_GROUP_SIZE)
+    offsets = context_windows(max_window, num_windows)
 
     if include_market_context:
-        joins.append(
-            "LEFT JOIN IndustryPerformance mkt"
-            " ON mkt.date = t.date AND mkt.hour = t.hour"
-            " AND mkt.scope = 'market' AND mkt.scope_id = 0"
-        )
-        for offset in context_windows(max_window, num_windows):
-            columns.append(
-                f"CASE WHEN {guard.format(alias='mkt')} THEN mkt.ret_lag_{offset} END"
-                f" AS market_close_ratio_lag_{offset}"
-            )
-        columns.append(
-            f"CASE WHEN {guard.format(alias='mkt')} THEN mkt.breadth END AS market_breadth"
-        )
+        joins.append(_context_join("mkt", "market", "0"))
+        columns += _scope_columns("mkt", "market", offsets)
+        columns.append(f"{_group_guard('mkt')} THEN mkt.breadth END AS market_breadth")
 
     if include_industry_context:
-        joins.append(
-            "LEFT JOIN IndustryPerformance ip"
-            " ON ip.date = t.date AND ip.hour = t.hour"
-            " AND ip.scope = 'office' AND ip.scope_id = i.office_id"
-        )
-        for offset in context_windows(max_window, num_windows):
-            columns.append(
-                f"CASE WHEN {guard.format(alias='ip')} THEN ip.ret_lag_{offset} END"
-                f" AS industry_close_ratio_lag_{offset}"
-            )
+        joins.append(_context_join("ip", "office", "i.office_id"))
+        columns += _scope_columns("ip", "industry", offsets)
 
     return columns, joins
 
 
-def context_windows(max_window, num_windows):
+def _group_guard(alias: str) -> str:
+    """Return the CASE prefix that nulls a scope with too few contributing members."""
+    return f"CASE WHEN {alias}.n_companies >= {MIN_CONTEXT_GROUP_SIZE}"
+
+
+def _context_join(alias: str, scope: str, scope_id: str) -> str:
+    """Return one LEFT JOIN against IndustryPerformance for a single scope.
+
+    Keyed on all four primary key columns so the join uses the index. A CTE here
+    instead makes SQLite materialise the table and index the wrong key, which
+    measured 324s against 7.6s on a 30-day window.
+
+    Args:
+        alias: Table alias to use in the join.
+        scope: Scope discriminator, "market" or "office".
+        scope_id: SQL expression for the scope id to match.
+
+    Returns:
+        A single LEFT JOIN clause.
+    """
+    return (
+        f"LEFT JOIN IndustryPerformance {alias}"
+        f" ON {alias}.date = t.date AND {alias}.hour = t.hour"
+        f" AND {alias}.scope = '{scope}' AND {alias}.scope_id = {scope_id}"
+    )
+
+
+def _scope_columns(alias: str, prefix: str, offsets: List[int]) -> List[str]:
+    """Return one ratio column per lookback for a single scope.
+
+    Args:
+        alias: Table alias the columns read from.
+        prefix: Column-name prefix, "market" or "industry".
+        offsets: Lookback offsets in bars.
+
+    Returns:
+        One SQL column expression per offset.
+    """
+    return [
+        f"{_group_guard(alias)} THEN {alias}.ret_lag_{offset} END"
+        f" AS {prefix}_close_ratio_lag_{offset}"
+        for offset in offsets
+    ]
+
+
+def context_windows(max_window: int, num_windows: int) -> List[int]:
     """Return the lookback offsets, matching construct_calculated_columns exactly.
 
     The residual only means anything when its numerator and denominator cover
@@ -625,8 +650,11 @@ def context_windows(max_window, num_windows):
 
 
 def construct_context_residual_columns(
-    max_window, num_windows, include_market_context=True, include_industry_context=True
-):
+    max_window: int,
+    num_windows: int,
+    include_market_context: bool = True,
+    include_industry_context: bool = True,
+) -> List[str]:
     """Return residual columns for the OUTER query, where the aliases are in scope.
 
     own / market is what isolates the part of a move that was not the market or

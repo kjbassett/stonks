@@ -1,5 +1,7 @@
 """Unit tests for src/prediction/dataset.py."""
 
+import os
+import tempfile
 import unittest
 
 import numpy as np
@@ -10,7 +12,11 @@ from src.prediction.dataset import (
     HybridDataset,
     NumericalDataset,
 )
-from src.prediction.pipeline_components import get_num_x_columns
+from src.prediction.pipeline_components import (
+    get_num_x_columns,
+    load_embedding_lookup,
+    save_embedding_lookup,
+)
 
 EMBEDDING_DIM = 4
 
@@ -118,9 +124,6 @@ class TestFeatureCountMatchesDataset(unittest.TestCase):
         self.assertEqual(stale, actual + 1)
 
 
-if __name__ == "__main__":
-    unittest.main()
-
 
 class TestEmbeddingLookupPersistence(unittest.TestCase):
     """The lookup must round-trip as one file, not one file per embedding."""
@@ -131,9 +134,6 @@ class TestEmbeddingLookupPersistence(unittest.TestCase):
     def test_saves_a_single_archive(self):
         # Arrange - ThePickler's generic path writes one pickle per array, which
         # produced 17,255 files for a single organism.
-        import tempfile, os
-        from src.prediction.pipeline_components import save_embedding_lookup
-
         with tempfile.TemporaryDirectory() as folder:
             # Act
             save_embedding_lookup(folder, "embedding_lookup", self._lookup())
@@ -141,12 +141,6 @@ class TestEmbeddingLookupPersistence(unittest.TestCase):
             self.assertEqual(len(os.listdir(folder)), 1)
 
     def test_round_trips_every_embedding(self):
-        import tempfile
-        from src.prediction.pipeline_components import (
-            load_embedding_lookup,
-            save_embedding_lookup,
-        )
-
         # Arrange
         lookup = self._lookup()
         with tempfile.TemporaryDirectory() as folder:
@@ -159,12 +153,9 @@ class TestEmbeddingLookupPersistence(unittest.TestCase):
             np.testing.assert_array_equal(restored[key], value)
 
     def test_empty_lookup_round_trips(self):
-        import tempfile
-        from src.prediction.pipeline_components import (
-            load_embedding_lookup,
-            save_embedding_lookup,
-        )
-
         with tempfile.TemporaryDirectory() as folder:
             name = save_embedding_lookup(folder, "embedding_lookup", {})
             self.assertEqual(load_embedding_lookup(folder, name), {})
+
+if __name__ == "__main__":
+    unittest.main()

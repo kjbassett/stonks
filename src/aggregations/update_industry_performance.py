@@ -8,11 +8,15 @@ nothing downstream can tell the difference.
 
 import logging
 from datetime import datetime
+from typing import TYPE_CHECKING
 
 from webrock.decorator import plugin
 from webrock.pause import wait_if_paused
 
 from src.utils.market_calendar import earliest_market_time
+
+if TYPE_CHECKING:
+    from src.data_access.IndustryPerformance import IndustryPerformance
 
 _log = logging.getLogger("aggregations.industry_performance")
 
@@ -62,13 +66,13 @@ async def update_industry_performance(
 
 
 async def _process_window(
-    performance, start: int, end: int, index: int, total: int
+    performance: "IndustryPerformance", start: int, end: int, index: int, total: int
 ) -> None:
     """Rebuild one time window, logging how long it took.
 
-    Windows overlap by design at their edges -- the lag columns chain across
-    bars, so each window recomputes its own leading bars from scratch. The write
-    is an upsert, so recomputing is harmless.
+    Windows read further back than they write, so each one recomputes bars an
+    earlier window already covered. The write is an upsert, so that overlap
+    costs time and changes nothing.
 
     Args:
         performance: IndustryPerformance DAO.
