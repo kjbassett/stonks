@@ -8,7 +8,9 @@ import re
 import unittest
 
 from src.data_access.IndustryPerformance import (
+    LAG_BUFFER_SECONDS,
     MARKET_SCOPE_ID,
+    MAX_BAR_GAP_SECONDS,
     MAX_LAG,
     MAX_LOG_RETURN,
     SCOPE_MARKET,
@@ -65,8 +67,24 @@ class TestBarReturnsCte(unittest.TestCase):
         )
 
     def test_close_is_guarded_before_the_logarithm(self):
-        # Arrange - ln of a non-positive close is undefined.
+        # Arrange - ln of a non-positive close is undefined, on either end of
+        # the ratio.
         self.assertIn("t.close > 0", self.sql)
+        self.assertIn("prev_close > 0", self.sql)
+
+    def test_returns_across_a_long_gap_are_dropped(self):
+        # Arrange - an illiquid company can go weeks without printing, and
+        # close/prev_close across that gap is a month's return wearing an hour's
+        # label. It also made the result depend on how far back the query read,
+        # since a distant previous bar falls inside one read window and outside
+        # another -- which is how this was found.
+        self.assertIn(f"end - prev_end <= {MAX_BAR_GAP_SECONDS}", self.sql)
+
+    def test_the_gap_allowance_covers_a_long_weekend(self):
+        # Arrange - normal gaps are 1h intraday, ~17.5h overnight, ~65h over a
+        # weekend and ~89h over a long weekend. Cutting below that would discard
+        # every Monday-morning bar.
+        self.assertGreater(MAX_BAR_GAP_SECONDS, 89 * 3600)
 
     def test_membership_matches_the_training_query(self):
         # Arrange - context members and training rows have to be one population,
@@ -97,8 +115,31 @@ class TestUpdateQuery(unittest.TestCase):
         # its bounds twice would raise at execution rather than at import.
         self.assertEqual(self.query.count("?"), len(self.params))
 
-    def test_bounds_are_passed_through(self):
-        self.assertEqual(self.params, (1_000, 2_000))
+    def test_history_is_read_before_the_window_it_writes(self):
+        # Arrange - the lag columns chain with "ROWS BETWEEN k-1 PRECEDING", and
+        # that frame only sees rows inside the query. Without extra history the
+        # first MAX_LAG-1 bars of every window would get a partial sum labelled
+        # as a full-depth return: a wrong value, not a missing one, and one that
+        # looks entirely plausible.
+        read_start, read_end, write_start = self.params
+        self.assertEqual(read_start, 1_000 - LAG_BUFFER_SECONDS)
+        self.assertEqual(read_end, 2_000)
+        self.assertEqual(write_start, 1_000)
+
+    def test_the_buffer_covers_the_deepest_lag(self):
+        # Arrange - at ~7 session hours a day, MAX_LAG bars is about 3.5 trading
+        # days; the buffer has to clear that plus weekends and holidays.
+        trading_days_needed = MAX_LAG / 7.0
+        self.assertGreater(LAG_BUFFER_SECONDS / 86400.0, trading_days_needed * 2)
+
+    def test_buffer_rows_are_discarded_after_the_window_functions(self):
+        # Arrange - WHERE runs before window functions, so filtering inside
+        # Scoped would shrink the very frames the buffer exists to fill. The
+        # filter has to sit outside, on the already-computed lags.
+        self.assertIn("FROM WithLags", self.sql)
+        self.assertIn("WHERE date >= DATE(?, 'unixepoch')", self.sql)
+        before_lags, _, _ = self.sql.partition("WithLags AS (")
+        self.assertNotIn("DATE(?, 'unixepoch')", before_lags)
 
     def test_grouping_is_by_date_and_hour_never_by_end(self):
         # Arrange - each company's bar ends when that company last traded, so
@@ -156,15 +197,28 @@ class TestUpdateQuery(unittest.TestCase):
             with self.subTest(column=col):
                 self.assertIn(f"{col} = excluded.{col}", self.sql)
 
-    def test_each_lag_uses_its_own_window_frame(self):
+    def test_each_lag_guards_the_frame_depth_it_uses(self):
         # Arrange - the off-by-one here is invisible: lag k built on a k-1 frame
         # returns a shorter-horizon return that still looks entirely plausible.
+        # Asserting the frame and its row-count guard together is what pins the
+        # two to the same k.
         for k in range(1, MAX_LAG + 1):
             with self.subTest(lag=k):
                 self.assertIn(
-                    f"ROWS BETWEEN {k - 1} PRECEDING AND CURRENT ROW )) AS ret_lag_{k}",
+                    f"ROWS BETWEEN {k - 1} PRECEDING AND CURRENT ROW) = {k} THEN",
                     self.sql,
                 )
+                self.assertIn(f"END AS ret_lag_{k}", self.sql)
+
+    def test_a_short_frame_yields_null_rather_than_a_partial_sum(self):
+        # Arrange - SUM over "ROWS BETWEEN k-1 PRECEDING" happily returns a
+        # partial sum when fewer than k rows exist, which is a shorter-horizon
+        # return wearing a longer horizon's name. That happens at the start of
+        # history and for any thinly-traded industry whose k bars reach back
+        # further than the read buffer.
+        self.assertIn("CASE WHEN COUNT(*) OVER", self.sql)
+        # One guard per lag column, no unguarded stragglers.
+        self.assertEqual(self.sql.count("CASE WHEN COUNT(*) OVER"), MAX_LAG)
 
     def test_lags_chain_within_a_scope(self):
         # Arrange - summing across scopes would mix the market into an industry.

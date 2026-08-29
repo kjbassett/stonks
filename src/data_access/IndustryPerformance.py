@@ -31,11 +31,34 @@ MAX_LAG = 24
 # members would move the mean by ~0.15% against real values inside ±0.5%.
 MAX_LOG_RETURN = 0.5
 
+# Largest gap allowed between a bar and the one it is differenced against. An
+# illiquid company can go weeks without printing, and close/prev_close across
+# that gap is a month's return wearing an hour's label -- it belongs in neither
+# the market average nor an industry's. It also makes the result depend on how
+# far back the query happened to read, since a distant previous bar falls inside
+# one read window and outside another, which is how this was found.
+#
+# Normal gaps: 1h within a session, ~17.5h overnight, ~65h over a weekend, ~89h
+# over a long weekend. Five days clears all of them.
+MAX_BAR_GAP_SECONDS = 5 * 24 * 3600
+
 # Scope discriminators. The whole market is stored as the all-industry roll-up so
 # both live in one table with one primary key.
 SCOPE_MARKET = "market"
 SCOPE_OFFICE = "office"
 MARKET_SCOPE_ID = 0
+
+# Extra history read before the requested window, so the deepest lag has a full
+# frame at the window's first bar. Without it the leading bars of every window
+# would have nothing to look back at.
+#
+# Deliberately generous. The frame counts rows in a scope's own partition, not
+# calendar time, so a thinly-traded industry that only prints a few bars a day
+# reaches much further back for its 24 than the market roll-up does. There is no
+# buffer that guarantees coverage for every scope, which is why the COUNT guard
+# in build_update_query emits NULL rather than a partial sum -- the buffer makes
+# full frames common, the guard makes short ones honest.
+LAG_BUFFER_SECONDS = 30 * 24 * 3600
 
 _LAGS = range(1, MAX_LAG + 1)
 
@@ -91,9 +114,9 @@ class IndustryPerformance(BaseDAO):
         """Recompute market and industry returns for every bar in a time window.
 
         Idempotent: re-running over the same window rewrites the same values.
-        Windows are recomputed wholesale rather than incrementally, because the
-        lag columns chain across bars and a partially-filled hour would otherwise
-        leave a wrong value behind rather than a missing one.
+        Reads LAG_BUFFER_SECONDS of extra history before ``start`` so the deepest
+        lag has a full frame at the first written bar, then writes only bars at
+        or after ``start``.
 
         Args:
             start: Unix timestamp for the start of the window (inclusive).
@@ -129,16 +152,19 @@ def build_bar_returns_cte() -> str:
         The BarReturns CTE body, without the enclosing WITH.
     """
     return f"""
-    BarReturns AS (
+    ConsecutiveBars AS (
         SELECT
             t.date,
             t.hour,
+            t.end,
+            t.close,
             i.office_id,
-            LN(
-                t.close / LAG(t.close, 1) OVER (
-                    PARTITION BY t.company_id ORDER BY t.end
-                )
-            ) AS log_return
+            LAG(t.close, 1) OVER (
+                PARTITION BY t.company_id ORDER BY t.end
+            ) AS prev_close,
+            LAG(t.end, 1) OVER (
+                PARTITION BY t.company_id ORDER BY t.end
+            ) AS prev_end
         FROM TradingDataAggregation t
         JOIN Company c ON t.company_id = c.id
         JOIN Industry i ON c.industry_id = i.id
@@ -152,6 +178,16 @@ def build_bar_returns_cte() -> str:
             AND t.close > 0
             AND t.end >= ?
             AND t.end <= ?
+    ),
+    BarReturns AS (
+        SELECT
+            date,
+            hour,
+            office_id,
+            LN(close / prev_close) AS log_return
+        FROM ConsecutiveBars
+        WHERE prev_close > 0
+            AND end - prev_end <= {MAX_BAR_GAP_SECONDS}
     )"""
 
 
@@ -168,11 +204,25 @@ def build_update_query(start: int, end: int) -> Tuple[str, tuple]:
     # Chained on the aggregated series -- a few thousand rows -- not on the 22M
     # source rows. Storing the ratios means the training-time join is a primary
     # key lookup against a plain table, with no CTE for SQLite to materialise.
+    #
+    # The COUNT guard is what keeps a short frame honest. SUM over
+    # "ROWS BETWEEN k-1 PRECEDING" happily returns a partial sum when fewer than
+    # k rows exist, which would be a shorter-horizon return wearing a longer
+    # horizon's name -- and it looks entirely plausible. That happens at the
+    # start of history and, because the frame counts rows in the scope's own
+    # partition rather than calendar time, for any thinly-traded industry whose
+    # 24 bars reach further back than the buffer. NULL is the honest answer;
+    # filter_out_missing_data already knows what to do with it.
+    frame = (
+        "PARTITION BY scope, scope_id ORDER BY date, hour "
+        "ROWS BETWEEN {k_minus_one} PRECEDING AND CURRENT ROW"
+    )
     lag_columns = ", ".join(
-        f"""EXP(SUM(mean_log_return) OVER (
-                PARTITION BY scope, scope_id ORDER BY date, hour
-                ROWS BETWEEN {k - 1} PRECEDING AND CURRENT ROW
-            )) AS ret_lag_{k}"""
+        f"""CASE WHEN COUNT(*) OVER ({frame.format(k_minus_one=k - 1)}) = {k}
+                 THEN EXP(SUM(mean_log_return) OVER (
+                     {frame.format(k_minus_one=k - 1)}
+                 ))
+            END AS ret_lag_{k}"""
         for k in _LAGS
     )
     # Excluded, not clipped: a reverse split is not a return, so it should not
@@ -201,6 +251,12 @@ def build_update_query(start: int, end: int) -> Tuple[str, tuple]:
             AVG(CASE WHEN log_return > 0 THEN 1.0 ELSE 0.0 END)
         FROM BarReturns WHERE {usable}
         GROUP BY date, hour, office_id
+    ),
+    WithLags AS (
+        SELECT
+            date, hour, scope, scope_id, n_companies, mean_log_return, breadth,
+            {lag_columns}
+        FROM Scoped
     )
     INSERT INTO IndustryPerformance (
         date, hour, scope, scope_id, n_companies, mean_log_return, breadth,
@@ -208,11 +264,15 @@ def build_update_query(start: int, end: int) -> Tuple[str, tuple]:
     )
     SELECT
         date, hour, scope, scope_id, n_companies, mean_log_return, breadth,
-        {lag_columns}
-    FROM Scoped
-    WHERE true
+        {", ".join(f"ret_lag_{k}" for k in _LAGS)}
+    FROM WithLags
+    -- Discards the buffer bars, which exist only to give the first real bar a
+    -- full window frame. Filtering here rather than in Scoped is required: WHERE
+    -- is applied before window functions, so filtering earlier would shrink the
+    -- frames it is meant to fill.
+    WHERE date >= DATE(?, 'unixepoch')
     ON CONFLICT (date, hour, scope, scope_id) DO UPDATE SET {updates}
     """
-    # Two placeholders, not four: BarReturns is declared once in the WITH clause
-    # and referenced twice, so its bounds are bound once.
-    return query, (start, end)
+    # Three placeholders: BarReturns is declared once and referenced twice, so
+    # its two bounds bind once, plus the write-window floor.
+    return query, (start - LAG_BUFFER_SECONDS, end, start)
