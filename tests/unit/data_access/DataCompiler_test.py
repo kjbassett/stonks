@@ -1,9 +1,13 @@
 import unittest
 
 from src.data_access.DataCompiler import (
+    MIN_CONTEXT_GROUP_SIZE,
     construct_calculated_columns,
+    construct_context_residual_columns,
+    construct_industry_performance_columns,
     construct_news_columns,
     construct_query,
+    context_windows,
 )
 
 
@@ -218,6 +222,163 @@ class TestConstructQueryNewsParamOrdering(unittest.TestCase):
         )
         self.assertEqual(params, ("AAPL",))
         self.assertNotIn("RankedNews", query)
+
+
+class TestIndustryPerformanceColumns(unittest.TestCase):
+    """The reader side: two joins, no CTE, no new window functions."""
+
+    def _build(self, **kwargs):
+        return construct_industry_performance_columns("hour", 24, 12, **kwargs)
+
+    def test_it_joins_the_table_directly_rather_than_through_a_cte(self):
+        # Arrange - a CTE here forces SQLite to materialise the table and build
+        # an automatic index on the wrong key. That measured 324s against 7.6s
+        # on a 30-day window, so the join has to hit the real primary key.
+        _cols, joins = self._build()
+        self.assertEqual(len(joins), 2)
+        for join in joins:
+            with self.subTest(join=join):
+                self.assertIn("LEFT JOIN IndustryPerformance", join)
+                self.assertNotIn("SELECT", join)
+
+    def test_joins_key_on_every_primary_key_column(self):
+        # Arrange - the primary key is (date, hour, scope, scope_id); leaving any
+        # of them off drops the index and scans per outer row.
+        _cols, joins = self._build()
+        for join in joins:
+            with self.subTest(join=join):
+                self.assertIn(".date = t.date", join)
+                self.assertIn(".hour = t.hour", join)
+                self.assertIn(".scope = ", join)
+                self.assertIn(".scope_id = ", join)
+
+    def test_the_market_scope_is_the_all_industry_roll_up(self):
+        cols, joins = self._build(include_industry_context=False)
+        self.assertIn("mkt.scope = 'market' AND mkt.scope_id = 0", joins[0])
+
+    def test_the_industry_scope_keys_on_the_office(self):
+        # Arrange - 370 industries average 8.8 members with 212 under five, so
+        # the aggregate is rolled up to the 10 offices.
+        _cols, joins = self._build(include_market_context=False)
+        self.assertIn("ip.scope_id = i.office_id", joins[0])
+        self.assertNotIn("industry_id", joins[0])
+
+    def test_thin_scopes_are_nulled_rather_than_averaged(self):
+        # Arrange - pre- and post-market bars can carry a handful of companies.
+        # A NULL the missing-data filter can act on beats a two-company average
+        # presented as the market.
+        cols, _joins = self._build()
+        for col in cols:
+            with self.subTest(col=col):
+                self.assertIn(f"n_companies >= {MIN_CONTEXT_GROUP_SIZE}", col)
+
+    def test_windows_match_the_own_company_lag_ratios(self):
+        # Arrange - a residual only means anything when numerator and
+        # denominator cover the same span.
+        own = construct_calculated_columns(
+            "hour", max_window=24, num_windows=12,
+            include_cv_close_ratio=False, include_avg_volume_ratio=False,
+            include_cv_volume_ratio=False,
+        )
+        own_offsets = sorted(int(c.rsplit("_", 1)[1]) for c in own)
+        self.assertEqual(sorted(context_windows(24, 12)), own_offsets)
+
+    def test_one_column_per_window_per_enabled_scope(self):
+        offsets = context_windows(24, 12)
+        market_only, _ = self._build(include_industry_context=False)
+        # one ratio per window, plus breadth once
+        self.assertEqual(len(market_only), len(offsets) + 1)
+        industry_only, _ = self._build(include_market_context=False)
+        self.assertEqual(len(industry_only), len(offsets))
+
+    def test_breadth_is_emitted_once_not_per_window(self):
+        cols, _joins = self._build()
+        self.assertEqual(sum("market_breadth" in c for c in cols), 1)
+
+    def test_both_flags_off_yields_nothing(self):
+        cols, joins = self._build(
+            include_market_context=False, include_industry_context=False
+        )
+        self.assertEqual((cols, joins), ([], []))
+
+    def test_minute_aggregation_is_skipped(self):
+        # Arrange - IndustryPerformance is keyed on (date, hour); there is no
+        # minute-level equivalent, and joining anyway would attach an hourly
+        # average to every minute bar in that hour.
+        self.assertEqual(construct_industry_performance_columns("minute", 24, 12), ([], []))
+
+
+class TestContextResidualColumns(unittest.TestCase):
+
+    def test_the_residual_divides_own_by_context(self):
+        # Arrange - own / market is what isolates the part of a move that was
+        # not the market doing it. Given the two inputs separately a network
+        # would have to learn division, which it approximates badly.
+        cols = construct_context_residual_columns(24, 12)
+        self.assertIn(
+            "close_ratio_lag_24 / NULLIF(market_close_ratio_lag_24, 0)"
+            " AS rel_market_close_ratio_lag_24",
+            cols,
+        )
+
+    def test_it_references_aliases_rather_than_repeating_the_lag(self):
+        # Arrange - these run in the wrapping SELECT, where the inner query's
+        # aliases are in scope. Repeating LAG(t.close, k) here instead measured
+        # +14% against the baseline query where this is +8%.
+        for col in construct_context_residual_columns(24, 12):
+            with self.subTest(col=col):
+                self.assertNotIn("LAG(", col)
+                self.assertNotIn("OVER", col)
+
+    def test_division_by_zero_is_guarded(self):
+        for col in construct_context_residual_columns(24, 12):
+            with self.subTest(col=col):
+                self.assertIn("NULLIF(", col)
+
+    def test_both_flags_off_yields_nothing(self):
+        self.assertEqual(
+            construct_context_residual_columns(
+                24, 12, include_market_context=False, include_industry_context=False
+            ),
+            [],
+        )
+
+
+class TestContextInTheGeneratedQuery(unittest.TestCase):
+
+    KWARGS = dict(
+        min_timestamp=1000, max_timestamp=2000, max_window=24, num_windows=12,
+        num_news=1, target_offset=24, include_after_hours=False,
+    )
+
+    def test_context_adds_no_window_functions(self):
+        # Arrange - the whole point of computing residuals in the outer SELECT.
+        # The 48 own-company lag windows already dominate this query; adding 24
+        # more for the residuals would be the single largest cost of the feature.
+        on, _ = construct_query("hour", **self.KWARGS)
+        off, _ = construct_query(
+            "hour", include_market_context=False,
+            include_industry_context=False, **self.KWARGS
+        )
+        self.assertEqual(on.count("LAG("), off.count("LAG("))
+
+    def test_the_query_joins_the_table_twice(self):
+        sql, _ = construct_query("hour", **self.KWARGS)
+        self.assertEqual(sql.count("LEFT JOIN IndustryPerformance"), 2)
+
+    def test_residuals_reach_the_generated_query(self):
+        sql, _ = construct_query("hour", **self.KWARGS)
+        self.assertIn("rel_market_close_ratio_lag_24", sql)
+        self.assertIn("rel_industry_close_ratio_lag_24", sql)
+
+    def test_flags_off_removes_every_trace(self):
+        sql, _ = construct_query(
+            "hour", include_market_context=False,
+            include_industry_context=False, **self.KWARGS
+        )
+        self.assertNotIn("IndustryPerformance", sql)
+        self.assertNotIn("rel_market", sql)
+        self.assertNotIn("market_breadth", sql)
 
 
 if __name__ == "__main__":

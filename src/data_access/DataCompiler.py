@@ -90,6 +90,8 @@ def construct_query(
     keep_latest_only: bool = False,
     symbols: Optional[List[str]] = None,
     include_after_hours: bool = True,
+    include_market_context: bool = True,
+    include_industry_context: bool = True,
 ) -> tuple[str, tuple]:
     inner_query, params = construct_inner_query(
         aggregation_interval,
@@ -106,9 +108,19 @@ def construct_query(
         include_avg_volume_ratio,
         include_cv_volume_ratio,
         symbols=symbols,
+        include_market_context=include_market_context,
+        include_industry_context=include_industry_context,
     )
     query = construct_full_query(
-        inner_query, keep_latest_only, include_target, target_offset, include_after_hours
+        inner_query,
+        keep_latest_only,
+        include_target,
+        target_offset,
+        include_after_hours,
+        max_window=max_window,
+        num_windows=num_windows,
+        include_market_context=include_market_context,
+        include_industry_context=include_industry_context,
     )
     return query, params
 
@@ -128,6 +140,8 @@ def construct_inner_query(
     include_avg_volume_ratio: bool = True,
     include_cv_volume_ratio: bool = True,
     symbols: Optional[List[str]] = None,
+    include_market_context: bool = True,
+    include_industry_context: bool = True,
 ) -> tuple[str, tuple]:
     ctes = []  # common table expressions
     columns = ["c.symbol"]
@@ -212,6 +226,20 @@ def construct_inner_query(
     ctes += news_cte
     columns += news_cols
     joins += news_joins
+
+    # Precomputed market and industry returns for this bar. Joined rather
+    # than aggregated here: the cross-sectional average is identical for every
+    # company in a bar and for every organism in a population, so computing it
+    # inline would repeat a 22M-row scan on every branch of every run.
+    context_columns, context_joins = construct_industry_performance_columns(
+        aggregation_interval,
+        max_window,
+        num_windows,
+        include_market_context=include_market_context,
+        include_industry_context=include_industry_context,
+    )
+    columns += context_columns
+    joins += context_joins
 
     # Add statistics for each window
     columns += construct_calculated_columns(
@@ -487,6 +515,139 @@ def construct_news_columns(
     return cte, columns, joins, params
 
 
+# Below this many contributing members a scope's average is describing a handful
+# of companies rather than a market or an industry. 370 industries average 8.8
+# members with 212 under five, which is why scopes are rolled up to the office
+# level -- but thin pre- and post-market bars can still fall short, and a NULL
+# the missing-data filter can act on beats a two-company average.
+MIN_CONTEXT_GROUP_SIZE = 5
+
+
+def construct_industry_performance_columns(
+    aggregation_interval,
+    max_window,
+    num_windows,
+    include_market_context=True,
+    include_industry_context=True,
+):
+    """Return (columns, joins) exposing precomputed market and industry returns.
+
+    Two direct joins against IndustryPerformance, whose primary key
+    (date, hour, scope, scope_id) serves them without a CTE. That matters: a CTE
+    here forces SQLite to materialise the table and build an automatic index on
+    the wrong key, which measured 324s against 7.6s on a 30-day window.
+
+    The residual columns -- own return divided by the market's or the
+    industry's -- are NOT emitted here. They are pure arithmetic over
+    close_ratio_lag_k and the columns below, and SQLite cannot reference a
+    SELECT alias within the same SELECT, so computing them here would mean
+    repeating each LAG expression. construct_full_query adds them in the
+    wrapping SELECT instead, where the aliases are already in scope: 24 fewer
+    window functions, measured at +8% over the baseline query rather than +14%.
+
+    Args:
+        aggregation_interval: "hour" or "minute".
+        max_window: Deepest lookback in bars.
+        num_windows: Number of lookback windows.
+        include_market_context: Emit the all-industry roll-up columns.
+        include_industry_context: Emit the per-industry-office columns.
+
+    Returns:
+        (columns, joins) to splice into the inner query.
+    """
+    if aggregation_interval != "hour":
+        return [], []
+    if not (include_market_context or include_industry_context):
+        return [], []
+
+    columns, joins = [], []
+    guard = "{alias}.n_companies >= " + str(MIN_CONTEXT_GROUP_SIZE)
+
+    if include_market_context:
+        joins.append(
+            "LEFT JOIN IndustryPerformance mkt"
+            " ON mkt.date = t.date AND mkt.hour = t.hour"
+            " AND mkt.scope = 'market' AND mkt.scope_id = 0"
+        )
+        for offset in context_windows(max_window, num_windows):
+            columns.append(
+                f"CASE WHEN {guard.format(alias='mkt')} THEN mkt.ret_lag_{offset} END"
+                f" AS market_close_ratio_lag_{offset}"
+            )
+        columns.append(
+            f"CASE WHEN {guard.format(alias='mkt')} THEN mkt.breadth END AS market_breadth"
+        )
+
+    if include_industry_context:
+        joins.append(
+            "LEFT JOIN IndustryPerformance ip"
+            " ON ip.date = t.date AND ip.hour = t.hour"
+            " AND ip.scope = 'office' AND ip.scope_id = i.office_id"
+        )
+        for offset in context_windows(max_window, num_windows):
+            columns.append(
+                f"CASE WHEN {guard.format(alias='ip')} THEN ip.ret_lag_{offset} END"
+                f" AS industry_close_ratio_lag_{offset}"
+            )
+
+    return columns, joins
+
+
+def context_windows(max_window, num_windows):
+    """Return the lookback offsets, matching construct_calculated_columns exactly.
+
+    The residual only means anything when its numerator and denominator cover
+    the same span, so these have to be the same offsets the own-company lag
+    ratios use.
+
+    Args:
+        max_window: Deepest lookback in bars.
+        num_windows: Number of lookback windows.
+
+    Returns:
+        List of integer offsets, excluding the zero-offset current bar.
+    """
+    if max_window == 0 or num_windows == 0:
+        return []
+    windows = np.linspace(0, max_window, num_windows + 1, dtype=int)
+    return list(dict.fromkeys(windows))[1:]
+
+
+def construct_context_residual_columns(
+    max_window, num_windows, include_market_context=True, include_industry_context=True
+):
+    """Return residual columns for the OUTER query, where the aliases are in scope.
+
+    own / market is what isolates the part of a move that was not the market or
+    the industry doing it. Emitting the ratio explicitly matters: given the two
+    inputs separately a network would have to learn division, which it
+    approximates badly.
+
+    Args:
+        max_window: Deepest lookback in bars.
+        num_windows: Number of lookback windows.
+        include_market_context: Emit market-relative residuals.
+        include_industry_context: Emit industry-relative residuals.
+
+    Returns:
+        List of SQL column expressions referencing inner-query aliases.
+    """
+    columns = []
+    for offset in context_windows(max_window, num_windows):
+        own = f"close_ratio_lag_{offset}"
+        if include_market_context:
+            columns.append(
+                f"{own} / NULLIF(market_close_ratio_lag_{offset}, 0)"
+                f" AS rel_market_close_ratio_lag_{offset}"
+            )
+        if include_industry_context:
+            columns.append(
+                f"{own} / NULLIF(industry_close_ratio_lag_{offset}, 0)"
+                f" AS rel_industry_close_ratio_lag_{offset}"
+            )
+    return columns
+
+
 def construct_calculated_columns(
     aggregation_interval,
     max_window,
@@ -557,7 +718,15 @@ def construct_calculated_columns(
 
 
 def construct_full_query(
-    inner_query, keep_latest_only, include_target, target_offset, include_after_hours=True
+    inner_query,
+    keep_latest_only,
+    include_target,
+    target_offset,
+    include_after_hours=True,
+    max_window=0,
+    num_windows=0,
+    include_market_context=False,
+    include_industry_context=False,
 ):
     # Both conditions filter on columns the inner query already computes
     # (rn_target from construct_target_column's row-numbering, is_after_hours
@@ -575,14 +744,32 @@ def construct_full_query(
     if not include_after_hours:
         conditions.append("is_after_hours = 0")
 
+    # own / market and own / industry: the part of a move that was not the
+    # market or the industry doing it. Computed here rather than in the inner
+    # query because SQLite cannot reference a SELECT alias within the same
+    # SELECT -- doing it there would mean repeating every LAG expression, which
+    # measured +14% against the baseline query where this is +8%.
+    residuals = construct_context_residual_columns(
+        max_window,
+        num_windows,
+        include_market_context=include_market_context,
+        include_industry_context=include_industry_context,
+    )
+    projection = "*" if not residuals else "*, " + ", ".join(residuals)
+
     if not keep_latest_only:
         if conditions:
-            return f"SELECT * FROM ({inner_query}) WHERE {' AND '.join(conditions)}"
+            return (
+                f"SELECT {projection} FROM ({inner_query})"
+                f" WHERE {' AND '.join(conditions)}"
+            )
+        if residuals:
+            return f"SELECT {projection} FROM ({inner_query})"
         return inner_query
 
     where_clause = f"WHERE {' AND '.join(conditions)}" if conditions else ""
     query = f"""
-    SELECT *
+    SELECT {projection}
     FROM (
         SELECT *,
                ROW_NUMBER() OVER (
