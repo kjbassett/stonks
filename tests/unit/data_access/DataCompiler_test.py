@@ -381,5 +381,89 @@ class TestContextInTheGeneratedQuery(unittest.TestCase):
         self.assertNotIn("market_breadth", sql)
 
 
+class TestFlagsReachEveryLayer(unittest.TestCase):
+    """A flag added to the SQL builder but not the callers above it.
+
+    load_data -> DataCompiler.get_data -> construct_query -> construct_inner_query.
+    Every layer restates the keyword, so adding one to the builder and stopping
+    there raises TypeError only when something actually loads data -- which the
+    SQL-level tests never do. That is exactly how include_market_context shipped
+    broken.
+    """
+
+    @staticmethod
+    def _params(func):
+        import inspect
+
+        return set(inspect.signature(func).parameters)
+
+    def test_every_include_flag_is_accepted_by_the_whole_chain(self):
+        # Arrange
+        import inspect
+
+        from src.data_access.DataCompiler import DataCompiler
+        from src.prediction.pipeline_components import load_data
+
+        builder_flags = {
+            name for name in self._params(construct_query) if name.startswith("include_")
+        }
+        self.assertTrue(builder_flags, "expected construct_query to expose include_ flags")
+
+        # Act / Assert
+        for layer in (DataCompiler.get_data, load_data):
+            with self.subTest(layer=layer.__qualname__):
+                missing = builder_flags - self._params(layer)
+                self.assertEqual(
+                    missing, set(),
+                    f"{layer.__qualname__} does not accept {sorted(missing)}",
+                )
+
+    def test_get_data_forwards_every_flag_it_accepts(self):
+        # Arrange - accepting a keyword and then dropping it is the quieter
+        # version of the same bug: no error, just a silently ignored setting.
+        # Checked by calling rather than reading the source, because some flags
+        # are forwarded positionally and both are correct.
+        import asyncio
+        from unittest.mock import AsyncMock, MagicMock, patch
+
+        import pandas as pd
+
+        from src.data_access.DataCompiler import DataCompiler
+
+        flags = {
+            name for name in self._params(construct_query) if name.startswith("include_")
+        }
+        # include_target=False changes which columns exist, so vary it separately.
+        toggled = {flag: False for flag in flags if flag != "include_target"}
+
+        db = MagicMock()
+        db.execute_query = AsyncMock(return_value=pd.DataFrame({"symbol": []}))
+        compiler = DataCompiler(db)
+
+        with patch(
+            "src.data_access.DataCompiler.construct_query",
+            return_value=("SELECT 1", ()),
+        ) as builder:
+            # Act
+            asyncio.run(compiler.get_data("hour", **toggled))
+
+        # Assert
+        _args, kwargs = builder.call_args
+        positional = dict(
+            zip(self._ordered_params(construct_query), builder.call_args.args)
+        )
+        seen = {**positional, **kwargs}
+        for flag, value in toggled.items():
+            with self.subTest(flag=flag):
+                self.assertIn(flag, seen, f"get_data dropped {flag}")
+                self.assertEqual(seen[flag], value, f"get_data altered {flag}")
+
+    @staticmethod
+    def _ordered_params(func):
+        import inspect
+
+        return list(inspect.signature(func).parameters)
+
+
 if __name__ == "__main__":
     unittest.main()

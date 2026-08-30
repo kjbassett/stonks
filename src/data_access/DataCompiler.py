@@ -42,6 +42,8 @@ class DataCompiler(BaseDAO):
         print_query: bool = False,
         symbols: Optional[List[str]] = None,
         include_after_hours: bool = True,
+        include_market_context: bool = True,
+        include_industry_context: bool = True,
     ) -> pd.DataFrame:
         query, params = construct_query(
             aggregation_interval,
@@ -60,6 +62,8 @@ class DataCompiler(BaseDAO):
             keep_latest_only=keep_latest_only,
             symbols=symbols if isinstance(symbols, list) else None,
             include_after_hours=include_after_hours,
+            include_market_context=include_market_context,
+            include_industry_context=include_industry_context,
         )
         if print_query:
             _log.debug("Query: %s", query)
