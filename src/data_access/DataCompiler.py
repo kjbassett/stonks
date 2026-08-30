@@ -656,15 +656,27 @@ def context_windows(max_window: int, num_windows: int) -> List[int]:
 def construct_context_residual_columns(
     max_window: int,
     num_windows: int,
-    include_market_context: bool = True,
-    include_industry_context: bool = True,
+    include_market_context: bool = False,
+    include_industry_context: bool = False,
 ) -> List[str]:
-    """Return residual columns for the OUTER query, where the aliases are in scope.
+    """Return own/market and own/industry residual columns. Off by default.
 
-    own / market is what isolates the part of a move that was not the market or
-    the industry doing it. Emitting the ratio explicitly matters: given the two
-    inputs separately a network would have to learn division, which it
-    approximates badly.
+    These were emitted on the theory that a network handed own and market
+    separately would have to learn division, which it approximates badly. That
+    reasoning does not survive the numbers. All three quantities are ratios near
+    1, and for a = 1 + alpha, b = 1 + beta with small alpha and beta,
+    a / b = 1 + alpha - beta + O(alpha*beta), so the residual is very nearly
+    own - market + 1. Measured on real data, corr(rel, own - market + 1) is
+    0.99996 to 0.99999 at every lookback: a linear combination of two columns
+    already present, which one linear layer reproduces for free.
+
+    Keeping them multiplied the standardized condition number of the ratio
+    block by roughly seven (71 -> 484) for no information gained. Standardization
+    handles the scale of these columns well -- it improves conditioning about
+    300-fold -- but it is an affine map, so it cannot remove a linear dependence.
+
+    Left in place, defaulted off, because the argument for them would come back
+    if the underlying columns ever stopped being ratios near 1.
 
     Args:
         max_window: Deepest lookback in bars.
@@ -770,6 +782,8 @@ def construct_full_query(
     num_windows=0,
     include_market_context=False,
     include_industry_context=False,
+    include_market_residuals=False,
+    include_industry_residuals=False,
 ):
     # Both conditions filter on columns the inner query already computes
     # (rn_target from construct_target_column's row-numbering, is_after_hours
@@ -800,8 +814,8 @@ def construct_full_query(
     residuals = construct_context_residual_columns(
         max_window,
         num_windows,
-        include_market_context=include_market_context,
-        include_industry_context=include_industry_context,
+        include_market_context=include_market_residuals,
+        include_industry_context=include_industry_residuals,
     )
     projection = "*" if not residuals else "*, " + ", ".join(residuals)
 

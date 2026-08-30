@@ -310,11 +310,19 @@ class TestIndustryPerformanceColumns(unittest.TestCase):
 
 class TestContextResidualColumns(unittest.TestCase):
 
-    def test_the_residual_divides_own_by_context(self):
-        # Arrange - own / market is what isolates the part of a move that was
-        # not the market doing it. Given the two inputs separately a network
-        # would have to learn division, which it approximates badly.
-        cols = construct_context_residual_columns(24, 12)
+    def test_residuals_are_off_by_default(self):
+        # Arrange - measured on real data, corr(rel, own - market + 1) is
+        # 0.99996 to 0.99999 at every lookback, because all three quantities are
+        # ratios near 1 and a/b = 1 + alpha - beta + O(alpha*beta) there. The
+        # column is a linear combination of two already present, so it adds no
+        # information and multiplied the standardized condition number of the
+        # ratio block by about seven.
+        self.assertEqual(construct_context_residual_columns(24, 12), [])
+
+    def test_the_residual_divides_own_by_context_when_asked(self):
+        # Arrange - the expression is kept because the argument for it returns
+        # if these columns ever stop being ratios near 1.
+        cols = construct_context_residual_columns(24, 12, include_market_context=True)
         self.assertIn(
             "close_ratio_lag_24 / NULLIF(market_close_ratio_lag_24, 0)"
             " AS rel_market_close_ratio_lag_24",
@@ -366,10 +374,21 @@ class TestContextInTheGeneratedQuery(unittest.TestCase):
         sql, _ = construct_query("hour", **self.KWARGS)
         self.assertEqual(sql.count("LEFT JOIN IndustryPerformance"), 2)
 
-    def test_residuals_reach_the_generated_query(self):
+    def test_all_three_levels_reach_the_generated_query(self):
+        # Arrange - own, industry and market are the decomposition the feature
+        # exists to provide; the model needs all three to tell a stock that rose
+        # because its sector rose from one that rose on its own.
         sql, _ = construct_query("hour", **self.KWARGS)
-        self.assertIn("rel_market_close_ratio_lag_24", sql)
-        self.assertIn("rel_industry_close_ratio_lag_24", sql)
+        self.assertIn("close_ratio_lag_24", sql)
+        self.assertIn("industry_close_ratio_lag_24", sql)
+        self.assertIn("market_close_ratio_lag_24", sql)
+
+    def test_residuals_do_not_reach_the_generated_query(self):
+        # Arrange - they are a linear combination of two of the three above, so
+        # a single linear layer reproduces them for free.
+        sql, _ = construct_query("hour", **self.KWARGS)
+        self.assertNotIn("rel_market_close_ratio_lag_24", sql)
+        self.assertNotIn("rel_industry_close_ratio_lag_24", sql)
 
     def test_flags_off_removes_every_trace(self):
         sql, _ = construct_query(
