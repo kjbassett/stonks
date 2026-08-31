@@ -88,8 +88,11 @@ async def sync_split_adjustments(since_days: int = 0) -> str:
 
     Fetches splits from Massive, skips any already recorded in StockSplit, deletes
     all TradingData / TradingDataAggregation / TradingDataAttemptedQueries for each
-    affected tracked company, and records the split so subsequent runs are no-ops.
-    Run fill_missing after this to repopulate with corrected adjusted prices.
+    affected tracked company, clears the IndustryPerformance bars that averaged
+    its stale prices, and records the split so subsequent runs are no-ops.
+
+    Run fill_missing after this to repopulate with corrected adjusted prices, then
+    update_hourly_aggregations and update_industry_performance in that order.
 
     Args:
         since_days: Relative day offset (e.g. ``-730`` = last 730 days) for a manual
@@ -136,6 +139,11 @@ async def sync_split_adjustments(since_days: int = 0) -> str:
 
         company_id = int(companies.iloc[0]["id"])
         await _clear_company_price_data(company_id)
+        # The market and industry averages for these bars included this
+        # company's unadjusted prices, so they are stale too. Cleared as a date
+        # window rather than the company's whole history: a ratio is
+        # scale-invariant, so only lookbacks that straddle the split are wrong.
+        await dao_manager.get_dao("IndustryPerformance").clear_bars_near(execution_date)
         await dao_manager.get_dao("StockSplit").insert(split_row)
         cleared.append(ticker)
         _log.info("Cleared price data for %s (split %s)", ticker, execution_date)
@@ -144,5 +152,6 @@ async def sync_split_adjustments(since_days: int = 0) -> str:
     return (
         f"Cleared data for {len(cleared)} companies: [{cleared_str}]. "
         f"Skipped {skipped} (already processed or untracked). "
-        f"Run fill_missing to repopulate."
+        f"Run fill_missing, then update_hourly_aggregations, then "
+        f"update_industry_performance to repopulate."
     )

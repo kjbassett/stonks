@@ -10,6 +10,8 @@ import unittest
 
 from src.data_access.IndustryPerformance import (
     LAG_BUFFER_SECONDS,
+    SPLIT_CLEAR_DAYS_AFTER,
+    SPLIT_CLEAR_DAYS_BEFORE,
     MARKET_SCOPE_ID,
     MAX_BAR_GAP_SECONDS,
     MAX_LAG,
@@ -245,6 +247,56 @@ class TestCleanData(unittest.IsolatedAsyncioTestCase):
         dao, db = self._dao()
         await dao.clean_data(1_700_000_000)
         self.assertIn("WHERE date <", db.execute_query.call_args[0][0])
+
+
+class TestClearBarsNear(unittest.IsolatedAsyncioTestCase):
+
+    @staticmethod
+    def _dao():
+        from unittest.mock import AsyncMock, MagicMock
+
+        from src.data_access.IndustryPerformance import IndustryPerformance
+
+        db = MagicMock()
+        db.execute_query = AsyncMock()
+        return IndustryPerformance(db), db
+
+    async def test_it_clears_a_window_around_the_split(self):
+        # Arrange - a ratio is scale-invariant, so an unadjusted split only
+        # corrupts bars whose lookback straddles it. Clearing the company's
+        # whole history instead would discard correct bars and force a full
+        # 35-minute rebuild for every split.
+        dao, db = self._dao()
+
+        # Act
+        await dao.clear_bars_near("2026-05-11")
+
+        # Assert
+        query, params = db.execute_query.call_args[0][:2]
+        self.assertIn(f"-{SPLIT_CLEAR_DAYS_BEFORE} days", query)
+        self.assertIn(f"+{SPLIT_CLEAR_DAYS_AFTER} days", query)
+        self.assertEqual(params, ("2026-05-11", "2026-05-11"))
+
+    async def test_the_window_reaches_past_the_deepest_lookback(self):
+        # Arrange - a bar MAX_LAG bars after the split still has a lookback that
+        # spans it. At roughly 7 session bars a day that is about 3.5 trading
+        # days, so a shorter window would leave stale rows behind.
+        self.assertGreater(SPLIT_CLEAR_DAYS_AFTER, MAX_LAG / 7.0)
+
+    async def test_it_clears_every_scope_not_just_one_industry(self):
+        # Arrange - the market roll-up averages the split company too, so its
+        # row is equally stale.
+        dao, db = self._dao()
+        await dao.clear_bars_near("2026-05-11")
+        query = db.execute_query.call_args[0][0]
+        self.assertNotIn("scope", query)
+
+    async def test_it_deletes_rather_than_updates(self):
+        # Arrange - the rows have to be absent so the maintenance plugin
+        # recomputes them; overwriting with nulls would leave them joinable.
+        dao, db = self._dao()
+        await dao.clear_bars_near("2026-05-11")
+        self.assertEqual(db.execute_query.call_args.kwargs["query_type"], "DELETE")
 
 
 if __name__ == "__main__":

@@ -79,6 +79,14 @@ MARKET_SCOPE_ID = 0
 # calendar time, and a thinly-traded name reaches much further back for its 24.
 LAG_BUFFER_SECONDS = 30 * 24 * 3600
 
+# Days of context invalidated on either side of a corporate action. A ratio is
+# scale-invariant, so an unadjusted split only corrupts bars whose lookback
+# window spans the split date -- the pre-split period is internally consistent
+# and so is the post-split one. MAX_LAG bars is about 3.5 trading days, so a
+# window of a few days each side covers every lag that straddles the event.
+SPLIT_CLEAR_DAYS_BEFORE = 2
+SPLIT_CLEAR_DAYS_AFTER = 10
+
 _LAGS = range(1, MAX_LAG + 1)
 
 # date and hour mirror TradingDataAggregation's declarations exactly. hour is
@@ -141,6 +149,27 @@ class IndustryPerformance(BaseDAO):
         """
         query, params = build_update_query(start, end)
         await self.db.execute_query(query, params, query_type="INSERT")
+
+    async def clear_bars_near(self, execution_date: str) -> None:
+        """Delete context rows around a corporate action so they get rebuilt.
+
+        Every scope is cleared, not just the affected company's industry: the
+        market roll-up averages that company too, so its row is equally stale.
+        The window is small enough that clearing all eleven scopes is cheaper
+        than looking up which one to spare.
+
+        Args:
+            execution_date: ISO date of the split, as recorded on StockSplit.
+        """
+        query = f"""
+        DELETE FROM {self.table_name}
+        WHERE date >= DATE(?, '-{SPLIT_CLEAR_DAYS_BEFORE} days')
+          AND date <= DATE(?, '+{SPLIT_CLEAR_DAYS_AFTER} days')
+        """
+        await self.db.execute_query(
+            query, (execution_date, execution_date), query_type="DELETE"
+        )
+        _log.info("Cleared industry performance around %s", execution_date)
 
     async def clean_data(self, min_timestamp: int) -> None:
         """Delete bars older than the retention cutoff.

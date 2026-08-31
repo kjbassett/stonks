@@ -232,9 +232,13 @@ class TestSyncSplitAdjustments(unittest.IsolatedAsyncioTestCase):
         ) as mock_dm:
             mock_limiter.__aenter__ = AsyncMock(return_value=None)
             mock_limiter.__aexit__ = AsyncMock(return_value=None)
-            mock_dm.get_dao.side_effect = lambda name: (
-                mock_split_dao if name == "StockSplit" else mock_company_dao
-            )
+            mock_performance_dao = MagicMock()
+            mock_performance_dao.clear_bars_near = AsyncMock()
+            mock_dm.get_dao.side_effect = lambda name: {
+                "StockSplit": mock_split_dao,
+                "IndustryPerformance": mock_performance_dao,
+            }.get(name, mock_company_dao)
+            self.performance_dao = mock_performance_dao
 
             from src.data_sources.corporate_actions import sync_split_adjustments
 
@@ -244,6 +248,92 @@ class TestSyncSplitAdjustments(unittest.IsolatedAsyncioTestCase):
         mock_split_dao.insert.assert_awaited_once()
         self.assertIn("CTNT", result)
         self.assertIn("1", result)
+
+    async def test_it_clears_industry_performance_for_the_split_date(self):
+        # Arrange - the market and industry averages for those bars included
+        # this company's unadjusted prices, so they are stale too. Without this
+        # the context table keeps values computed from prices the run just
+        # deleted, and nothing downstream can tell.
+        split = self._make_split(ticker="RCON", date="2026-05-11")
+        mock_split_dao = MagicMock()
+        mock_split_dao.insert = AsyncMock()
+        mock_company_dao = MagicMock()
+        mock_company_dao.get = AsyncMock(return_value=pd.DataFrame([{"id": 77}]))
+        mock_performance_dao = MagicMock()
+        mock_performance_dao.clear_bars_near = AsyncMock()
+
+        with patch(
+            "src.data_sources.corporate_actions._get_recent_splits",
+            new=AsyncMock(return_value=[split]),
+        ), patch(
+            "src.data_sources.corporate_actions._is_split_processed",
+            new=AsyncMock(return_value=False),
+        ), patch(
+            "src.data_sources.corporate_actions._clear_company_price_data",
+            new=AsyncMock(),
+        ), patch(
+            "src.data_sources.corporate_actions.call_limiter",
+        ) as mock_limiter, patch(
+            "src.data_sources.corporate_actions.make_rest_client",
+        ), patch(
+            "src.data_sources.corporate_actions.dao_manager"
+        ) as mock_dm:
+            mock_limiter.__aenter__ = AsyncMock(return_value=None)
+            mock_limiter.__aexit__ = AsyncMock(return_value=None)
+            mock_dm.get_dao.side_effect = lambda name: {
+                "StockSplit": mock_split_dao,
+                "IndustryPerformance": mock_performance_dao,
+            }.get(name, mock_company_dao)
+
+            from src.data_sources.corporate_actions import sync_split_adjustments
+
+            # Act
+            await sync_split_adjustments(since_days=-30)
+
+        # Assert
+        mock_performance_dao.clear_bars_near.assert_awaited_once_with("2026-05-11")
+
+    async def test_it_does_not_clear_context_for_an_untracked_ticker(self):
+        # Arrange - no company row means no prices were ever averaged, so there
+        # is nothing stale to remove and clearing would discard good bars.
+        split = self._make_split(ticker="NOPE")
+        mock_split_dao = MagicMock()
+        mock_split_dao.insert = AsyncMock()
+        mock_company_dao = MagicMock()
+        mock_company_dao.get = AsyncMock(return_value=pd.DataFrame([]))
+        mock_performance_dao = MagicMock()
+        mock_performance_dao.clear_bars_near = AsyncMock()
+
+        with patch(
+            "src.data_sources.corporate_actions._get_recent_splits",
+            new=AsyncMock(return_value=[split]),
+        ), patch(
+            "src.data_sources.corporate_actions._is_split_processed",
+            new=AsyncMock(return_value=False),
+        ), patch(
+            "src.data_sources.corporate_actions._clear_company_price_data",
+            new=AsyncMock(),
+        ), patch(
+            "src.data_sources.corporate_actions.call_limiter",
+        ) as mock_limiter, patch(
+            "src.data_sources.corporate_actions.make_rest_client",
+        ), patch(
+            "src.data_sources.corporate_actions.dao_manager"
+        ) as mock_dm:
+            mock_limiter.__aenter__ = AsyncMock(return_value=None)
+            mock_limiter.__aexit__ = AsyncMock(return_value=None)
+            mock_dm.get_dao.side_effect = lambda name: {
+                "StockSplit": mock_split_dao,
+                "IndustryPerformance": mock_performance_dao,
+            }.get(name, mock_company_dao)
+
+            from src.data_sources.corporate_actions import sync_split_adjustments
+
+            # Act
+            await sync_split_adjustments(since_days=-30)
+
+        # Assert
+        mock_performance_dao.clear_bars_near.assert_not_awaited()
 
     async def test_skips_already_processed_split(self):
         split = self._make_split()
@@ -297,9 +387,13 @@ class TestSyncSplitAdjustments(unittest.IsolatedAsyncioTestCase):
         ) as mock_dm:
             mock_limiter.__aenter__ = AsyncMock(return_value=None)
             mock_limiter.__aexit__ = AsyncMock(return_value=None)
-            mock_dm.get_dao.side_effect = lambda name: (
-                mock_split_dao if name == "StockSplit" else mock_company_dao
-            )
+            mock_performance_dao = MagicMock()
+            mock_performance_dao.clear_bars_near = AsyncMock()
+            mock_dm.get_dao.side_effect = lambda name: {
+                "StockSplit": mock_split_dao,
+                "IndustryPerformance": mock_performance_dao,
+            }.get(name, mock_company_dao)
+            self.performance_dao = mock_performance_dao
 
             from src.data_sources.corporate_actions import sync_split_adjustments
 
