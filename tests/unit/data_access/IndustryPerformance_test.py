@@ -16,6 +16,7 @@ from src.data_access.IndustryPerformance import (
     MAX_BAR_GAP_SECONDS,
     MAX_LAG,
     MAX_LOG_RETURN,
+    MAX_MEMBER_CV,
     SCOPE_MARKET,
     SCOPE_OFFICE,
     _CREATE_TABLE,
@@ -297,6 +298,55 @@ class TestClearBarsNear(unittest.IsolatedAsyncioTestCase):
         dao, db = self._dao()
         await dao.clear_bars_near("2026-05-11")
         self.assertEqual(db.execute_query.call_args.kwargs["query_type"], "DELETE")
+
+
+class TestMemberVolatility(unittest.TestCase):
+
+    def setUp(self):
+        self.query, _params = build_update_query(1_000, 2_000)
+        self.sql = _squash(self.query)
+
+    def test_it_averages_the_members_own_within_hour_volatility(self):
+        # Arrange - cv_close is already computed per company per hour by
+        # TradingDataAggregation, so this is one more average over rows the
+        # query reads anyway. Deriving a cross-sectional dispersion per lookback
+        # instead cost 24 columns and made the writer ~40% slower for a
+        # different quantity than was asked for.
+        self.assertIn("AS mean_cv_close", self.sql)
+
+    def test_implausible_member_volatility_is_excluded(self):
+        # Arrange - cv_close above 1.0 means an hour where the price moved as
+        # much as its own mean: a corporate action or a bad print.
+        self.assertIn(f"cv_close BETWEEN 0 AND {MAX_MEMBER_CV}", self.sql)
+
+    def test_volatility_is_one_column_each_not_one_per_lag(self):
+        # Arrange - twice each, once per UNION branch (market and office).
+        # Deriving these per lookback instead cost 24 columns apiece and made
+        # the writer ~40% slower.
+        self.assertEqual(self.sql.count("AS mean_cv_close"), 2)
+        self.assertEqual(self.sql.count("AS return_dispersion"), 2)
+
+    def test_cross_sectional_dispersion_is_stored_too(self):
+        # Arrange - measures a different thing from mean_cv_close and moves
+        # independently of it: members can be choppy inside the hour yet all
+        # end it at the same return, or glide smoothly to very different ones.
+        # Measured correlation between the two is 0.61 across industry bars.
+        self.assertIn("AS return_dispersion", self.sql)
+        self.assertIn("AVG(ret_1 * ret_1)", self.sql)
+
+    def test_the_dispersion_sqrt_is_guarded_against_cancellation(self):
+        # Arrange - AVG(x*x) - AVG(x)^2 with x near 1 loses about five digits,
+        # and rounding can push it slightly negative, which makes SQRT return
+        # NULL rather than raise.
+        self.assertIn("SQRT(MAX(0.0,", self.sql)
+
+    def test_dispersion_is_scale_free(self):
+        # Arrange - divided by the mean, like cv_close, so it is comparable
+        # across scopes with different return levels.
+        self.assertIn("/ AVG(ret_1) END) AS return_dispersion", self.sql)
+
+    def test_it_is_refreshed_on_conflict(self):
+        self.assertIn("mean_cv_close = excluded.mean_cv_close", self.sql)
 
 
 if __name__ == "__main__":

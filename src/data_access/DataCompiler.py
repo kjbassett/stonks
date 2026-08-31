@@ -616,7 +616,15 @@ def _context_join(alias: str, scope: str, scope_id: str) -> str:
 
 
 def _scope_columns(alias: str, prefix: str, offsets: List[int]) -> List[str]:
-    """Return one ratio column per lookback for a single scope.
+    """Return the ratio and dispersion columns per lookback for a single scope.
+
+    Emits one ratio per lookback plus two volatility columns, which measure
+    different things and move independently. mean_cv_close is the members' own
+    within-hour choppiness, averaged. return_dispersion is how far their returns
+    spread around each other, so it says how much of the move was idiosyncratic
+    rather than shared. Both feed the uncertainty head rather than the direction,
+    and for industry scopes both vary within a bar, so unlike the market ratios
+    they can also affect rank.
 
     Args:
         alias: Table alias the columns read from.
@@ -624,13 +632,21 @@ def _scope_columns(alias: str, prefix: str, offsets: List[int]) -> List[str]:
         offsets: Lookback offsets in bars.
 
     Returns:
-        One SQL column expression per offset.
+        One ratio column per offset, plus two volatility columns.
     """
-    return [
+    columns = [
         f"{_group_guard(alias)} THEN {alias}.ret_lag_{offset} END"
         f" AS {prefix}_close_ratio_lag_{offset}"
         for offset in offsets
     ]
+    columns.append(
+        f"{_group_guard(alias)} THEN {alias}.mean_cv_close END AS {prefix}_cv_close"
+    )
+    columns.append(
+        f"{_group_guard(alias)} THEN {alias}.return_dispersion END"
+        f" AS {prefix}_return_dispersion"
+    )
+    return columns
 
 
 def context_windows(max_window: int, num_windows: int) -> List[int]:

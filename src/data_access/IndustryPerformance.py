@@ -58,6 +58,12 @@ def lag_log_return_cap(k: int) -> float:
 # k bars normally span about 5 hours each once overnights and weekends are
 # amortised, so the allowance is a fixed slack for a long weekend plus a
 # generous per-bar term.
+# A within-hour coefficient of variation above this is a corporate action or a
+# bad print, not volatility -- cv_close is a standard deviation over one hour's
+# minute bars divided by their mean, so 1.0 already means the price moved as
+# much as its own average.
+MAX_MEMBER_CV = 1.0
+
 MAX_BAR_GAP_SECONDS = 5 * 24 * 3600
 MAX_SPAN_PER_BAR_SECONDS = 12 * 3600
 
@@ -89,6 +95,17 @@ SPLIT_CLEAR_DAYS_AFTER = 10
 
 _LAGS = range(1, MAX_LAG + 1)
 
+
+def lag_column_names() -> list:
+    """Every per-lag column the table stores, in schema order."""
+    return [f"ret_lag_{k}" for k in _LAGS]
+
+
+def value_column_names() -> list:
+    """Every non-key column the table stores."""
+    return (["n_companies", "breadth", "mean_cv_close", "return_dispersion"]
+            + lag_column_names())
+
 # date and hour mirror TradingDataAggregation's declarations exactly. hour is
 # INTEGER there despite being written by strftime('%H', ...) -- INTEGER affinity
 # converts '09' to 9 on the way in. Declaring TEXT here would still produce
@@ -105,6 +122,8 @@ CREATE TABLE IF NOT EXISTS IndustryPerformance (
     n_companies     INTEGER NOT NULL,
     breadth         REAL,
     {", ".join(f"ret_lag_{k} REAL" for k in _LAGS)},
+    mean_cv_close   REAL,
+    return_dispersion REAL,
     PRIMARY KEY (date, hour, scope, scope_id)
 )
 """
@@ -127,11 +146,13 @@ class IndustryPerformance(BaseDAO):
             "PRAGMA table_info(IndustryPerformance)", query_type="SELECT"
         )
         existing = {row[1] for row in columns}
-        for k in _LAGS:
-            if f"ret_lag_{k}" not in existing:
-                # Additive, so raising MAX_LAG keeps the rows already computed.
+        for name in lag_column_names() + ["mean_cv_close", "return_dispersion"]:
+            if name not in existing:
+                # Additive, so raising MAX_LAG or adding a new per-lag statistic
+                # keeps the rows already computed. They hold NULL for the new
+                # column until the next rebuild covers them.
                 await self.db.execute_query(
-                    f"ALTER TABLE IndustryPerformance ADD COLUMN ret_lag_{k} REAL",
+                    f"ALTER TABLE IndustryPerformance ADD COLUMN {name} REAL",
                     query_type="INSERT",
                 )
         await super().init2()
@@ -217,6 +238,7 @@ def build_member_returns_cte() -> str:
             t.date,
             t.hour,
             i.office_id,
+            t.cv_close,
             {", ".join(columns)}
         FROM TradingDataAggregation t
         JOIN Company c ON t.company_id = c.id
@@ -246,17 +268,32 @@ def build_update_query(start: int, end: int) -> Tuple[str, tuple]:
         (query, params) ready for execute_query.
     """
     averages = ", ".join(f"AVG(ret_{k}) AS ret_lag_{k}" for k in _LAGS)
+    # Mean of the members' own within-hour coefficient of variation: how
+    # volatile this scope's companies were inside the bar. A volatility signal
+    # for the uncertainty head rather than a directional one. cv_close is
+    # already computed per company per hour by TradingDataAggregation, so this
+    # is one more average over rows the query is reading anyway.
+    dispersion = (
+        f"AVG(CASE WHEN cv_close BETWEEN 0 AND {MAX_MEMBER_CV} THEN cv_close END)"
+        " AS mean_cv_close, "
+        # Cross-sectional: how far the members' returns spread around their own
+        # mean. Divided by that mean so it is scale-free like cv_close. The
+        # SQRT is guarded because AVG(x*x) - AVG(x)^2 with x near 1 loses about
+        # five digits to cancellation and can round slightly negative, which
+        # would make SQRT return NULL -- the same failure TradingDataAggregation
+        # documents for its own cv columns.
+        "(CASE WHEN AVG(ret_1) > 0 THEN "
+        "SQRT(MAX(0.0, AVG(ret_1 * ret_1) - AVG(ret_1) * AVG(ret_1))) / AVG(ret_1)"
+        " END) AS return_dispersion"
+    )
     # COUNT over ret_1 rather than * so n_companies is the number of members that
     # actually contributed a return, which is what MIN_GROUP_SIZE needs to see.
     aggregates = (
         f"COUNT(ret_1) AS n_companies, "
         f"AVG(CASE WHEN ret_1 > 1 THEN 1.0 ELSE 0.0 END) AS breadth, "
-        f"{averages}"
+        f"{dispersion}, {averages}"
     )
-    updates = ", ".join(
-        f"{col} = excluded.{col}"
-        for col in ["n_companies", "breadth"] + [f"ret_lag_{k}" for k in _LAGS]
-    )
+    updates = ", ".join(f"{col} = excluded.{col}" for col in value_column_names())
     query = f"""
     WITH {build_member_returns_cte()},
     Scoped AS (
@@ -273,12 +310,10 @@ def build_update_query(start: int, end: int) -> Tuple[str, tuple]:
         GROUP BY date, hour, office_id
     )
     INSERT INTO IndustryPerformance (
-        date, hour, scope, scope_id, n_companies, breadth,
-        {", ".join(f"ret_lag_{k}" for k in _LAGS)}
+        date, hour, scope, scope_id, {", ".join(value_column_names())}
     )
     SELECT
-        date, hour, scope, scope_id, n_companies, breadth,
-        {", ".join(f"ret_lag_{k}" for k in _LAGS)}
+        date, hour, scope, scope_id, {", ".join(value_column_names())}
     FROM Scoped
     -- Discards the buffer bars, which exist only so the deepest lag can reach
     -- its predecessor at the first real bar.

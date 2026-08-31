@@ -285,11 +285,31 @@ class TestIndustryPerformanceColumns(unittest.TestCase):
 
     def test_one_column_per_window_per_enabled_scope(self):
         offsets = context_windows(24, 12)
+        # One ratio per window, plus one volatility column, plus breadth for
+        # market only.
         market_only, _ = self._build(include_industry_context=False)
-        # one ratio per window, plus breadth once
-        self.assertEqual(len(market_only), len(offsets) + 1)
+        self.assertEqual(len(market_only), len(offsets) + 3)
         industry_only, _ = self._build(include_market_context=False)
-        self.assertEqual(len(industry_only), len(offsets))
+        self.assertEqual(len(industry_only), len(offsets) + 2)
+
+    def test_each_scope_carries_one_volatility_column(self):
+        # Arrange - the mean of the members' own within-hour cv_close, for the
+        # uncertainty head. Industry's version varies within a bar, so unlike
+        # the market ratio columns it can also affect rank.
+        cols, _joins = self._build()
+        for name in ("market_cv_close", "market_return_dispersion",
+                     "industry_cv_close", "industry_return_dispersion"):
+            with self.subTest(column=name):
+                self.assertEqual(sum(c.endswith(f"AS {name}") for c in cols), 1)
+
+    def test_the_volatility_column_carries_the_group_guard(self):
+        # Arrange - a volatility averaged over two companies is not a scope's
+        # volatility, same as the ratios.
+        cols, _joins = self._build()
+        for col in cols:
+            if col.endswith(("_cv_close", "_return_dispersion")):
+                with self.subTest(col=col):
+                    self.assertIn(f"n_companies >= {MIN_CONTEXT_GROUP_SIZE}", col)
 
     def test_breadth_is_emitted_once_not_per_window(self):
         cols, _joins = self._build()
