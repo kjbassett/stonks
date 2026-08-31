@@ -188,67 +188,73 @@ class TestPopulationBranching(unittest.TestCase):
             for i in range(len(tuner.model_space))
         ]
 
-    def test_the_pipeline_runs_once_per_target_offset_and_no_more(self):
-        # Arrange - every gene from load_data through training is expensive and
-        # is shared by everything with the same target_offset. If any other early
-        # hyperparameter came unpinned, these counts would climb and the run
-        # would train more models than it has horizons to compare.
+    def test_the_data_pipeline_runs_once_per_target_offset_and_no_more(self):
+        # Arrange - every gene from load_data through create_datasets is
+        # expensive and is shared by everything with the same target_offset. The
+        # network genes downstream are deliberately open, but if any *data*
+        # hyperparameter came unpinned these counts would climb and the pipeline
+        # would be rebuilt for it. That is the difference between one data load
+        # and pop_size of them.
         model_space, _, _ = create_model_space(0, 0)
-        trading_index = _gene_index(model_space, TRADING_GENE_NAME)
+        model_index = _gene_index(model_space, MODEL_GENE_NAME)
 
         # Act
         counts = self._branch_counts()
 
         # Assert
         self.assertEqual(
-            counts[:trading_index], [TARGET_OFFSETS] * trading_index,
-            "Every gene before trading_policy should have exactly one branch per "
-            "target_offset. More means an early hyperparameter is unpinned and "
-            "the data pipeline is being re-run for it.",
+            counts[:model_index], [TARGET_OFFSETS] * model_index,
+            "Every gene before the model should have exactly one branch per "
+            "target_offset. More means a data hyperparameter is unpinned and "
+            "the pipeline is being rebuilt for it.",
         )
 
-    def test_the_population_forks_at_the_trading_gene(self):
-        # Arrange - if this collapses to the number of target_offsets, organisms
-        # share one cached result and only three strategies are ever backtested,
-        # so the search silently does nothing.
+    def test_every_organism_gets_its_own_backtest(self):
+        # Arrange - if the trading gene collapsed to fewer branches than the
+        # population, organisms would share a cached backtest and the strategy
+        # search would silently do nothing. It no longer forks *further* than
+        # the model gene, because the network genes are open enough that every
+        # organism already has a unique model -- which is also why this run
+        # costs one training per organism.
         model_space, _, _ = create_model_space(0, 0)
         trading_index = _gene_index(model_space, TRADING_GENE_NAME)
+        pop_size = 40
 
         # Act
-        counts = self._branch_counts()
+        counts = self._branch_counts(pop_size=pop_size)
 
         # Assert
-        self.assertGreater(counts[trading_index], counts[trading_index - 1])
+        self.assertEqual(counts[trading_index], pop_size)
 
-    def test_the_network_no_longer_forks_the_population(self):
-        # Arrange - the architecture search is finished and its genes are pinned.
-        # An unpinned one would cost a full training run per organism for a
-        # question already answered.
+    def test_the_network_forks_but_stays_bounded_by_the_population(self):
+        # Arrange - the network genes are open again because the feature set
+        # changed under them: 48 own-company lag columns became 12, plus 30
+        # market and industry columns. Each distinct network shape costs a
+        # training, so this asserts the count is a search rather than a
+        # per-organism explosion. Discrete options are what bound it -- a
+        # ContinuousRange here would make every organism unique.
         model_space, _, _ = create_model_space(0, 0)
-        model_index = _model_gene_index(model_space)
+        model_index = _gene_index(model_space, MODEL_GENE_NAME)
+        pop_size = 60
 
         # Act
-        counts = self._branch_counts()
+        counts = self._branch_counts(pop_size=pop_size)
 
         # Assert
-        self.assertEqual(counts[model_index], TARGET_OFFSETS)
+        self.assertGreater(
+            counts[model_index], TARGET_OFFSETS,
+            "The network genes are open, so the model gene should fork beyond "
+            "one branch per target_offset.",
+        )
+        self.assertLessEqual(counts[model_index], pop_size)
 
-    def test_the_benchmark_runs_once_per_target_offset(self):
-        # Arrange - the naive benchmark consuming no trading hyperparameter is
-        # not on its own enough to make it shared: ezmt shares a gene only when
-        # every preceding gene renders identically too. This is what makes
-        # "it costs one backtest per branch, not one per organism" checkable
-        # rather than a comment that quietly stops being true.
-        model_space, _, _ = create_model_space(0, 0)
-        benchmark_index = _gene_index(model_space, BENCHMARK_GENE_NAME)
-        trading_index = _gene_index(model_space, TRADING_GENE_NAME)
-
-        # Act
-        counts = self._branch_counts()
-
-        # Assert
-        self.assertLess(benchmark_index, trading_index)
-        self.assertEqual(counts[benchmark_index], TARGET_OFFSETS)
+    def test_no_gene_forks_more_than_the_population(self):
+        # Arrange - a branch count above pop_size would mean the cache key is
+        # being computed from something that is not the DNA.
+        counts = self._branch_counts(pop_size=40)
+        for index, count in enumerate(counts):
+            with self.subTest(gene=index):
+                self.assertLessEqual(count, 40)
 
 
 class TestSearchSpace(unittest.TestCase):
@@ -290,25 +296,32 @@ class TestSearchSpace(unittest.TestCase):
         # Assert
         self.assertEqual(too_early, {})
 
-    def test_every_network_gene_is_pinned(self):
-        # Arrange - this used to assert 0 was reachable for each subnet depth, so
-        # "no subnet" could compete. That question is answered: only the numeric
-        # subnet earned its parameters. What matters now is the opposite -- an
-        # unpinned network gene would spend a full training run per organism
-        # re-asking it, and would fork the population before the trading genes
-        # ever get a chance to.
-        _, hyperparam_space, _ = create_model_space(0, 0)
-        network_genes = [
-            "n_hidden_layers", "hidden_dim", "dropout_rate", "learning_rate",
-            "numeric_subnet_n_layers", "numeric_subnet_width_mult",
-            "text_subnet_n_layers", "text_subnet_width_mult",
-            "y_subnet_n_layers", "y_subnet_width_mult",
-            "uncertainty_subnet_n_layers", "uncertainty_subnet_width_mult",
-        ]
+    def test_every_data_pipeline_gene_is_pinned(self):
+        # Arrange - target_offset is the one early gene deliberately left open.
+        # Any other unpinned gene consumed before the model forks the data
+        # pipeline, and each extra branch is a full rebuild of the most
+        # expensive part of the run. The network genes downstream are open on
+        # purpose and are checked by TestPopulationBranching instead.
+        model_space, hyperparam_space, _ = create_model_space(0, 0)
+        model_index = _gene_index(model_space, MODEL_GENE_NAME)
+        early = self._first_use_by_hyperparameter(
+            model_space, set(hyperparam_space)
+        )
+
         # Act / Assert
-        for name in network_genes:
+        for name, index in sorted(early.items()):
+            if index >= model_index or name == "target_offset":
+                continue
             with self.subTest(gene=name):
-                self.assertEqual(len(hyperparam_space[name].options), 1)
+                options = getattr(hyperparam_space[name], "options", None)
+                self.assertIsNotNone(
+                    options, f"{name} is consumed at gene {index}, before the "
+                    "model, so it must be discrete")
+                self.assertEqual(
+                    len(options), 1,
+                    f"{name} is consumed at gene {index}, before the model. "
+                    "Opening it forks the data pipeline.",
+                )
 
     def test_no_hyperparameter_is_shadowed_by_a_state_key(self):
         # Arrange - ezmt resolves a gene's argument from state first and only

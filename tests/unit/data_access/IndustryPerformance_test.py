@@ -318,7 +318,13 @@ class TestMemberVolatility(unittest.TestCase):
     def test_implausible_member_volatility_is_excluded(self):
         # Arrange - cv_close above 1.0 means an hour where the price moved as
         # much as its own mean: a corporate action or a bad print.
-        self.assertIn(f"cv_close BETWEEN 0 AND {MAX_MEMBER_CV}", self.sql)
+        self.assertIn(f"cv_close > 0 AND cv_close <= {MAX_MEMBER_CV}", self.sql)
+
+    def test_a_zero_member_volatility_is_treated_as_missing(self):
+        # Arrange - TradingDataAggregation writes cv_close = 0 rather than NULL
+        # when avg_close is zero. That is a fallback, not a perfectly flat hour,
+        # and averaging it in drags the scope's volatility toward zero.
+        self.assertIn("cv_close > 0", self.sql)
 
     def test_volatility_is_one_column_each_not_one_per_lag(self):
         # Arrange - twice each, once per UNION branch (market and office).

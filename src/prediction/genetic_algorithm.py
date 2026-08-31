@@ -321,11 +321,15 @@ def create_model_space(max_timestamp, min_timestamp):
         # when aggregation is minutes, seconds ahead of current row for calculating percent changes
         # when aggregation is hours, rows ahead of current row for calculating percent changes
         # TODO fix this ^ nonsense. Go to rows only because it skips over closed market hours
+        # Cut from 24/12 to 3/3. Within-bar rank correlation against the target
+        # is concentrated at the short end: Newey-West t of -5.29 at lag 2
+        # against -1.80 at lag 12 and -0.80 at lag 24. The deep lookbacks were
+        # contributing mostly noise, and each one costs four columns.
         "max_window": DiscreteOrdinal(
-            [24]  # range(24, 73)
+            [3]  # range(24, 73)
         ),  # maximum row behind current row to see trends
         "num_windows": DiscreteOrdinal(
-            [12]  # [5, 10, 15]
+            [3]  # [5, 10, 15]
         ),  # number of points in time behind current row to compare for trends
         "num_news": DiscreteOrdinal(
             [1]
@@ -371,18 +375,23 @@ def create_model_space(max_timestamp, min_timestamp):
         # remaining uncertainty is in how predictions become trades, not in the
         # network. Pinning these puts the whole search budget on the trading genes
         # and lets organisms sharing a target_offset share one trained model.
-        "n_hidden_layers": DiscreteOrdinal(
-            [4]  # [2, 3, 4, 6, 8, 12]
-        ),  # number of hidden layers in NN (1 projection + n-1 residual blocks)
-        "hidden_dim": DiscreteOrdinal(
-            [750]  # [250, 500, 750]
-        ),  # number of nodes per hidden layer
-        "dropout_rate": DiscreteOrdinal(
-            [0.09547474062579094]  # ContinuousRange(0.0, 0.15)
-        ),  # chance of dropout per dropout layer in NN
-        "learning_rate": DiscreteOrdinal(
-            [0.0015489031575686926]  # ContinuousRange(1e-4, 3e-3)
-        ),
+        # Reopened. These were pinned when the feature set was 48 own-company
+        # lag columns; this run cuts that to 12 and adds 30 market and industry
+        # columns, so the network shape that won under the old inputs is not
+        # obviously right for these. Opening them costs nothing extra: every one
+        # of these is consumed at or after the model gene, so the data pipeline
+        # stays a single shared branch and the number of trainings is capped by
+        # pop_size however many genes are open.
+        # Discrete, not ContinuousRange, even though these are consumed at or
+        # after the model gene rather than in the data pipeline. ezmt keys its
+        # cache on dna2str(), which stringifies the raw float, so a continuous
+        # value here gives every organism a unique model DNA and no two ever
+        # share a trained model -- pop_size trainings instead of a handful.
+        # Discrete options let organisms that draw the same shape share one.
+        "n_hidden_layers": DiscreteOrdinal([2, 3, 4, 6]),
+        "hidden_dim": DiscreteOrdinal([250, 500, 750]),
+        "dropout_rate": DiscreteOrdinal([0.0, 0.05, 0.1, 0.15]),
+        "learning_rate": DiscreteOrdinal([3e-4, 1e-3, 3e-3]),
         # PINNED-EARLY GENE (filter_out_missing_data) — see news_history_threshold.
         "missing_data_%_threshold": DiscreteOrdinal(
             [0.1]  # [0.05, 0.2]
@@ -411,17 +420,20 @@ def create_model_space(max_timestamp, min_timestamp):
         # layers. The three width_mults below sit on 0-layer subnets, so they are
         # inert — kept at their winning values so the DNA string stays readable
         # against the organism this was pinned from.
-        "numeric_subnet_n_layers": DiscreteOrdinal([2]),  # [0, 1, 2, 3]
-        "numeric_subnet_width_mult": DiscreteOrdinal(
-            [0.4859177492876533]  # ContinuousRange(0.25, 2.0)
-        ),  # numeric subnet hidden width as a multiple of its own input dim
+        "numeric_subnet_n_layers": DiscreteOrdinal([1, 2, 3]),
+        "numeric_subnet_width_mult": DiscreteOrdinal([0.5, 1.0, 2.0]),
+        # Still pinned: news reaches 2.8% of hourly bars, and the search has
+        # already zeroed this subnet twice. It is not worth a branch.
         "text_subnet_n_layers": DiscreteOrdinal([0]),  # [0, 1, 2, 3]
         "text_subnet_width_mult": DiscreteOrdinal([0.29356384717877554]),
         # --- Post-trunk heads (0 layers = bare nn.Linear) ---
-        "y_subnet_n_layers": DiscreteOrdinal([0]),  # [0, 1, 2]
-        "y_subnet_width_mult": DiscreteOrdinal([0.586804164172872]),
-        "uncertainty_subnet_n_layers": DiscreteOrdinal([0]),  # [0, 1, 2]
-        "uncertainty_subnet_width_mult": DiscreteOrdinal([1.9210181583660828]),
+        # Both reopened. The uncertainty head had no capacity at all, which made
+        # the two new industry volatility columns unusable for what they are
+        # for; a bare Linear cannot combine them with anything.
+        "y_subnet_n_layers": DiscreteOrdinal([0, 1, 2]),
+        "y_subnet_width_mult": DiscreteOrdinal([0.5, 1.0, 2.0]),
+        "uncertainty_subnet_n_layers": DiscreteOrdinal([1, 2]),
+        "uncertainty_subnet_width_mult": DiscreteOrdinal([0.5, 1.0, 2.0]),
         # --- Two-phase (mean warm-up) training ---
         "warmup_max_epochs": DiscreteOrdinal(
             [10]  # [0, 3, 5, 8]

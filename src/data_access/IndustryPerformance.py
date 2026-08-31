@@ -62,6 +62,10 @@ def lag_log_return_cap(k: int) -> float:
 # bad print, not volatility -- cv_close is a standard deviation over one hour's
 # minute bars divided by their mean, so 1.0 already means the price moved as
 # much as its own average.
+#
+# Zero is excluded at the low end because TradingDataAggregation writes 0 rather
+# than NULL when avg_close is zero. That is a fallback, not a measurement of a
+# perfectly flat hour, and averaging it in drags the scope's volatility down.
 MAX_MEMBER_CV = 1.0
 
 MAX_BAR_GAP_SECONDS = 5 * 24 * 3600
@@ -290,8 +294,8 @@ def build_update_query(start: int, end: int) -> Tuple[str, tuple]:
     # already computed per company per hour by TradingDataAggregation, so this
     # is one more average over rows the query is reading anyway.
     dispersion = (
-        f"AVG(CASE WHEN cv_close BETWEEN 0 AND {MAX_MEMBER_CV} THEN cv_close END)"
-        " AS avg_member_cv_close, "
+        f"AVG(CASE WHEN cv_close > 0 AND cv_close <= {MAX_MEMBER_CV}"
+        " THEN cv_close END) AS avg_member_cv_close, "
         # Cross-sectional: how far the members' returns spread around their own
         # mean. Divided by that mean so it is scale-free like cv_close. The
         # SQRT is guarded because AVG(x*x) - AVG(x)^2 with x near 1 loses about
