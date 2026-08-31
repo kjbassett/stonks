@@ -350,8 +350,17 @@ def create_model_space(max_timestamp, min_timestamp):
         # (Spearman +0.019, t=2.13; noise by bar 3) — so the horizon it is trained
         # on may simply be the wrong one. Forking here means three data pipelines
         # and three trained models, which will not fit in memory at once.
+        # Pinned to 1 to test the three-bar lookback on its own terms. The
+        # signal that motivated max_window=3 was measured against a 24-hour
+        # target, and both runs so far picked 24 -- but target_offset is
+        # wall-clock hours, not bars, so 24 spans an overnight gap and reaches
+        # into Monday from a Friday. 1 is genuinely the next hourly bar, which
+        # is the horizon a three-bar lookback is actually about.
+        #
+        # Pinning it also collapses the data pipeline from three branches to
+        # one, so this run costs one pipeline and eight trainings.
         "target_offset": DiscreteOrdinal(
-            [1, 3, 24]  # How far in the future we are predicting. "next_close" is an option
+            [1]  # [1, 3, 24]. "next_close" is an option
         ),
         "include_close_ratio": DiscreteOrdinal(
             [True]  # [True, False]

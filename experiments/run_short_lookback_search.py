@@ -12,11 +12,15 @@ The network genes are open again, because the feature set changed under them:
 IndustryPerformance. The uncertainty head in particular goes from 0 layers to 1
 or 2, since it had no capacity to use the two new volatility columns.
 
-Cost, traced against the configured search space: the data pipeline runs three
-times, once per target_offset, and every organism draws a distinct network, so
-each costs its own training. That is 3 pipelines and 8 trainings, against 3 and
-3 for the pinned-network run. Generation 2 resumes from the checkpoints
-generation 1 wrote, so it costs 8 backtests rather than 8 more trainings.
+target_offset is pinned to 1. It is wall-clock hours rather than bars, so the
+24 both previous runs selected spans an overnight gap and reaches into Monday
+from a Friday afternoon -- roughly seven hours of actual trading. 1 is genuinely
+the next hourly bar, which is the horizon a three-bar lookback is about.
+
+Cost: pinning target_offset collapses the data pipeline to a single branch, so
+this run costs 1 pipeline and 8 trainings against the previous 3 and 8.
+Generation 2 resumes from generation 1's checkpoints, and now also carries the
+best organism forward without retraining it, so it costs at most 7 backtests.
 
 Requires IndustryPerformance to be populated over the same window. Run
 update_industry_performance first; the columns join as NULL otherwise, and
@@ -41,7 +45,7 @@ from src.prediction.genetic_algorithm import run_genetic_algorithm
 WINDOW_DAYS = 180
 POP_SIZE = 8
 GENERATIONS = 2
-RUN_NAME = "short_lookback_180d"
+RUN_NAME = "short_lookback_offset1_180d"
 
 _log = logging.getLogger("run_short_lookback_search")
 
@@ -63,7 +67,8 @@ async def main() -> None:
                 f"{WINDOW_DAYS}-day window, 70/10/20 train/test/validation. "
                 "max_window 3, num_windows 3. Network genes reopened including "
                 "the uncertainty head. Market and industry context columns from "
-                "IndustryPerformance. target_offset searched over 1, 3 and 24. "
+                "IndustryPerformance. target_offset pinned to 1, the next "
+                "hourly bar. "
                 "Scores are per-day compound return of the realised P&L against "
                 "a naive equal-weight benchmark saved alongside."
             ),

@@ -32,9 +32,16 @@ TRADING_GENE_NAME = "trading_policy"
 # Runs the naive baseline every strategy is compared against.
 BENCHMARK_GENE_NAME = "naive_benchmark"
 
-# Values target_offset can take. The population splits into one data pipeline
-# and one trained model per value, which is what forces the sequential run.
-TARGET_OFFSETS = 3
+def _target_offsets() -> int:
+    """How many values target_offset can take, read from the configuration.
+
+    Derived rather than hard-coded: the count is a property of the search space
+    and pinning target_offset for a run should not be a test failure. What the
+    tests care about is that the data pipeline forks exactly this many ways and
+    no more.
+    """
+    _, hyperparam_space, _ = create_model_space(0, 0)
+    return len(hyperparam_space["target_offset"].options)
 
 # State keys holding whole datasets or models. Pickling any of these into a
 # subprocess copies them; sharing them by reference does not.
@@ -203,7 +210,7 @@ class TestPopulationBranching(unittest.TestCase):
 
         # Assert
         self.assertEqual(
-            counts[:model_index], [TARGET_OFFSETS] * model_index,
+            counts[:model_index], [_target_offsets()] * model_index,
             "Every gene before the model should have exactly one branch per "
             "target_offset. More means a data hyperparameter is unpinned and "
             "the pipeline is being rebuilt for it.",
@@ -242,7 +249,7 @@ class TestPopulationBranching(unittest.TestCase):
 
         # Assert
         self.assertGreater(
-            counts[model_index], TARGET_OFFSETS,
+            counts[model_index], _target_offsets(),
             "The network genes are open, so the model gene should fork beyond "
             "one branch per target_offset.",
         )
@@ -383,11 +390,30 @@ class TestSearchSpace(unittest.TestCase):
         # collapsed to one option the run would backtest one strategy twelve
         # times and report it as a search.
         _, hyperparam_space, _ = create_model_space(0, 0)
-        varying = ["target_offset", "selection_rule", "weighting_rule"]
+        # target_offset is not in this list: it is pinned for runs that are
+        # asking a different question, and the search still means something
+        # without it. The trading genes are the ones whose collapse would make
+        # the run backtest a single strategy and report it as a search.
+        varying = ["selection_rule", "weighting_rule"]
         # Act / Assert
         for name in varying:
             with self.subTest(gene=name):
                 self.assertGreater(len(hyperparam_space[name].options), 1)
+
+    def test_something_still_forks_the_population(self):
+        # Arrange - the underlying concern behind pinning: if every gene were
+        # pinned, every organism would be identical, one result would be cached
+        # and reused, and the run would report a search it never performed.
+        _, hyperparam_space, _ = create_model_space(0, 0)
+
+        # Act
+        open_genes = [
+            name for name, hp in hyperparam_space.items()
+            if getattr(hp, "options", None) is None or len(hp.options) > 1
+        ]
+
+        # Assert
+        self.assertGreater(len(open_genes), 1, "nothing varies, so nothing is searched")
 
 
 class TestModelTunerConfiguration(unittest.IsolatedAsyncioTestCase):
