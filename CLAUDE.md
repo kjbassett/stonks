@@ -92,6 +92,14 @@ If the intent of a requirement is unclear, do not assume. Instead, stop and list
 - See memory/trading.md for trading module design and safety rules.
 - See memory/architecture.md for full data flow, DB schema, and tech stack details.
 
+## Communication Style
+- Be concise. Prefer the shortest response that answers the question.
+- Never repeat a point already made, in the same response or a later one. Do not restate a finding to introduce it, then again to conclude it.
+- Do not re-explain reasoning the user has already accepted.
+- Lead with the answer. Supporting detail comes after, and only if it changes what the user would do.
+- Avoid LaTeX and mathematical notation; it does not render here. Use plain language, or code if precision is needed.
+- Do not summarize prior work unless asked.
+
 ## Things Claude Must Never Do in This Repo
 - Claude must not modify the public API contract of any endpoint without asking the user and explaining why.
 - Add new dependencies in requirements.txt without asking a human.
