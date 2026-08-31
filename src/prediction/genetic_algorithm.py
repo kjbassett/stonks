@@ -70,14 +70,20 @@ GENERATIONS = 2
 # Maximum epochs for the main (NLL) training phase; early stopping usually ends it sooner.
 MAX_EPOCHS = 20
 # Train batches between validation passes.
-BATCHES_BEFORE_VALIDATION = 250
+#
+# Raised from 250. Patience is counted in validation passes, not epochs, so at
+# 250 a patience of 20 covered 5,000 batches -- 20% of one epoch over 25,035
+# batches. Every organism early-stopped inside its first epoch, seeing roughly
+# 590,000 of 1.6M training rows once, and MAX_EPOCHS=20 was never reachable:
+# it would need 500,000 batches against a patience that expired at 9,250.
+BATCHES_BEFORE_VALIDATION = 1000
 # Batches sampled per validation pass. The test loader is shuffled when this is
 # set, so each pass sees a fresh random subset and the reported loss carries a
 # sampling error of roughly sqrt(2/N). At batch_size 64 that is ~2.5% for 50
 # batches and ~1.4% for 150 — worth the extra forward passes because this value
 # drives both best-checkpoint selection and early stopping, and noise there means
 # selecting checkpoints that are only randomly better.
-VAL_BATCHES = 150
+VAL_BATCHES = 500
 
 
 def _parse_log_states(value: str) -> Union[bool, int, list]:
@@ -405,8 +411,13 @@ def create_model_space(max_timestamp, min_timestamp):
         "missing_data_%_threshold": DiscreteOrdinal(
             [0.1]  # [0.05, 0.2]
         ),  # threshold of % of missing data to remove pt.
+        # 30 passes of BATCHES_BEFORE_VALIDATION is a little over one epoch, so
+        # a model has to stop improving across a whole pass over the data before
+        # training ends, rather than across a fifth of one. Sized with margin
+        # because epoch length moves with the data: 25,035 batches this run,
+        # 23,989 the last.
         "patience": DiscreteOrdinal(
-            [20]
+            [30]
         ),
         # PINNED-EARLY GENES (drop_near_zero) — see news_history_threshold.
         "max_drop_prob": DiscreteOrdinal(
@@ -449,7 +460,7 @@ def create_model_space(max_timestamp, min_timestamp):
         ),  # cap on mean-only warm-up epochs; 0 = today's single-phase training.
         # Warm-up ends adaptively (via warmup_patience) whenever MSE plateaus,
         # not necessarily after running this many epochs.
-        "warmup_patience": DiscreteOrdinal([10]),  # [3, 5, 8]
+        "warmup_patience": DiscreteOrdinal([12]),  # [3, 5, 8]
         # --- Trading genes. All consumed by trading_policy, the last gene, so
         # every organism sharing a target_offset shares one trained model and
         # forks only here: one extra organism costs one extra backtest.

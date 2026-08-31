@@ -546,5 +546,82 @@ class TestSaveFigure(unittest.TestCase):
             save_figure(self.folder, "chart", os.path.join(self.folder, "gone.png"))
 
 
+class TestTrainingSchedule(unittest.TestCase):
+    """Patience is counted in validation passes, not epochs.
+
+    At 250 batches between passes, a patience of 20 covered 5,000 batches --
+    a fifth of one epoch over 25,035. Every organism early-stopped inside its
+    first epoch, and MAX_EPOCHS=20 was unreachable: it needs 500,000 batches
+    against a patience that expired at 9,250.
+    """
+
+    # Batches in one epoch, observed across two real runs. It moves with the
+    # data -- 25,035 and 23,989 -- so the larger is used and the assertions
+    # below are about covering an epoch, not about hitting an exact count.
+    OBSERVED_EPOCH_BATCHES = 25035
+
+    def test_patience_spans_at_least_one_epoch(self):
+        # Arrange - a model should have to stop improving across a whole pass
+        # over the data, not a fraction of one.
+        from src.prediction.genetic_algorithm import BATCHES_BEFORE_VALIDATION
+
+        _, hyperparam_space, _ = create_model_space(0, 0)
+        patience = hyperparam_space["patience"].options[0]
+
+        # Act
+        span = patience * BATCHES_BEFORE_VALIDATION
+
+        # Assert
+        self.assertGreaterEqual(span, self.OBSERVED_EPOCH_BATCHES)
+
+    def test_warmup_patience_is_shorter_than_the_main_phase(self):
+        # Arrange - warm-up exists to get the mean roughly right before the
+        # variance head starts learning; it should not consume the budget.
+        _, hyperparam_space, _ = create_model_space(0, 0)
+        self.assertLess(
+            hyperparam_space["warmup_patience"].options[0],
+            hyperparam_space["patience"].options[0],
+        )
+
+    def test_the_validation_signal_is_quieter_than_the_gaps_it_judges(self):
+        # Arrange - the stopping decision reads differences between successive
+        # smoothed losses. A real run showed those differences wandering by a
+        # few percent while the sampling error was 1.4%, so noise was being
+        # read as "no improvement".
+        import math
+
+        from src.prediction.genetic_algorithm import VAL_BATCHES
+
+        # Act - standard error of a mean over VAL_BATCHES * batch_size samples.
+        _, hyperparam_space, _ = create_model_space(0, 0)
+        batch_size = hyperparam_space["batch_size"].options[0]
+        noise = math.sqrt(2 / (VAL_BATCHES * batch_size))
+
+        # Assert
+        self.assertLess(noise, 0.01, "validation noise above 1% makes early "
+                                     "stopping a coin flip on small gaps")
+
+    def test_max_epochs_is_reachable_within_the_patience_budget(self):
+        # Arrange - MAX_EPOCHS=20 was decorative: patience expired at a third of
+        # epoch 1, so the cap never bound. It should be the thing that ends
+        # training when the model keeps improving.
+        from src.prediction.genetic_algorithm import (
+            BATCHES_BEFORE_VALIDATION,
+            MAX_EPOCHS,
+        )
+
+        _, hyperparam_space, _ = create_model_space(0, 0)
+        patience = hyperparam_space["patience"].options[0]
+
+        # Act - epochs a model reaches if it improves just often enough to keep
+        # resetting patience once per patience window.
+        reachable = (patience * BATCHES_BEFORE_VALIDATION) / self.OBSERVED_EPOCH_BATCHES
+
+        # Assert - at least one full epoch per patience window, so a steadily
+        # improving model can walk to MAX_EPOCHS instead of stopping in epoch 1.
+        self.assertGreaterEqual(reachable, 1.0)
+        self.assertGreater(MAX_EPOCHS, 1)
+
+
 if __name__ == "__main__":
     unittest.main()
