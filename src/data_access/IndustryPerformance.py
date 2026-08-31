@@ -98,12 +98,12 @@ _LAGS = range(1, MAX_LAG + 1)
 
 def lag_column_names() -> list:
     """Every per-lag column the table stores, in schema order."""
-    return [f"ret_lag_{k}" for k in _LAGS]
+    return [f"avg_close_ratio_lag_{k}" for k in _LAGS]
 
 
 def value_column_names() -> list:
     """Every non-key column the table stores."""
-    return (["n_companies", "breadth", "mean_cv_close", "return_dispersion"]
+    return (["n_members", "share_members_up", "avg_member_cv_close", "member_return_cv"]
             + lag_column_names())
 
 # date and hour mirror TradingDataAggregation's declarations exactly. hour is
@@ -119,11 +119,11 @@ CREATE TABLE IF NOT EXISTS IndustryPerformance (
     hour            INTEGER NOT NULL,
     scope           TEXT    NOT NULL,
     scope_id        INTEGER NOT NULL,
-    n_companies     INTEGER NOT NULL,
-    breadth         REAL,
-    {", ".join(f"ret_lag_{k} REAL" for k in _LAGS)},
-    mean_cv_close   REAL,
-    return_dispersion REAL,
+    n_members     INTEGER NOT NULL,
+    share_members_up         REAL,
+    {", ".join(f"avg_close_ratio_lag_{k} REAL" for k in _LAGS)},
+    avg_member_cv_close   REAL,
+    member_return_cv REAL,
     PRIMARY KEY (date, hour, scope, scope_id)
 )
 """
@@ -140,13 +140,29 @@ class IndustryPerformance(BaseDAO):
         super().__init__(db, "IndustryPerformance")
 
     async def init2(self) -> None:
-        """Create the table if absent, adding any lag columns a smaller MAX_LAG missed."""
+        """Create the table if absent, migrating a stale schema and filling gaps."""
+        if await self.table_exists():
+            columns = await self.db.execute_query(
+                "PRAGMA table_info(IndustryPerformance)", query_type="SELECT"
+            )
+            names = {row[1] for row in columns}
+            # An earlier schema named these ret_lag_N / n_companies / breadth /
+            # mean_cv_close / return_dispersion. Renaming column by column would
+            # leave the old ones behind holding the only populated data, so the
+            # table is dropped instead. Nothing is lost that a rebuild cannot
+            # reproduce -- every row is derived from TradingDataAggregation.
+            if names and "avg_close_ratio_lag_1" not in names:
+                _log.info("Dropping pre-rename IndustryPerformance schema")
+                await self.db.execute_query(
+                    "DROP TABLE IndustryPerformance", query_type="DELETE"
+                )
+
         await self.db.execute_query(_CREATE_TABLE, query_type="INSERT")
         columns = await self.db.execute_query(
             "PRAGMA table_info(IndustryPerformance)", query_type="SELECT"
         )
         existing = {row[1] for row in columns}
-        for name in lag_column_names() + ["mean_cv_close", "return_dispersion"]:
+        for name in value_column_names():
             if name not in existing:
                 # Additive, so raising MAX_LAG or adding a new per-lag statistic
                 # keeps the rows already computed. They hold NULL for the new
@@ -267,7 +283,7 @@ def build_update_query(start: int, end: int) -> Tuple[str, tuple]:
     Returns:
         (query, params) ready for execute_query.
     """
-    averages = ", ".join(f"AVG(ret_{k}) AS ret_lag_{k}" for k in _LAGS)
+    averages = ", ".join(f"AVG(ret_{k}) AS avg_close_ratio_lag_{k}" for k in _LAGS)
     # Mean of the members' own within-hour coefficient of variation: how
     # volatile this scope's companies were inside the bar. A volatility signal
     # for the uncertainty head rather than a directional one. cv_close is
@@ -275,7 +291,7 @@ def build_update_query(start: int, end: int) -> Tuple[str, tuple]:
     # is one more average over rows the query is reading anyway.
     dispersion = (
         f"AVG(CASE WHEN cv_close BETWEEN 0 AND {MAX_MEMBER_CV} THEN cv_close END)"
-        " AS mean_cv_close, "
+        " AS avg_member_cv_close, "
         # Cross-sectional: how far the members' returns spread around their own
         # mean. Divided by that mean so it is scale-free like cv_close. The
         # SQRT is guarded because AVG(x*x) - AVG(x)^2 with x near 1 loses about
@@ -284,13 +300,13 @@ def build_update_query(start: int, end: int) -> Tuple[str, tuple]:
         # documents for its own cv columns.
         "(CASE WHEN AVG(ret_1) > 0 THEN "
         "SQRT(MAX(0.0, AVG(ret_1 * ret_1) - AVG(ret_1) * AVG(ret_1))) / AVG(ret_1)"
-        " END) AS return_dispersion"
+        " END) AS member_return_cv"
     )
-    # COUNT over ret_1 rather than * so n_companies is the number of members that
+    # COUNT over ret_1 rather than * so n_members is the number of members that
     # actually contributed a return, which is what MIN_GROUP_SIZE needs to see.
     aggregates = (
-        f"COUNT(ret_1) AS n_companies, "
-        f"AVG(CASE WHEN ret_1 > 1 THEN 1.0 ELSE 0.0 END) AS breadth, "
+        f"COUNT(ret_1) AS n_members, "
+        f"AVG(CASE WHEN ret_1 > 1 THEN 1.0 ELSE 0.0 END) AS share_members_up, "
         f"{dispersion}, {averages}"
     )
     updates = ", ".join(f"{col} = excluded.{col}" for col in value_column_names())

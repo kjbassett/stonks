@@ -270,7 +270,7 @@ class TestIndustryPerformanceColumns(unittest.TestCase):
         cols, _joins = self._build()
         for col in cols:
             with self.subTest(col=col):
-                self.assertIn(f"n_companies >= {MIN_CONTEXT_GROUP_SIZE}", col)
+                self.assertIn(f"n_members >= {MIN_CONTEXT_GROUP_SIZE}", col)
 
     def test_windows_match_the_own_company_lag_ratios(self):
         # Arrange - a residual only means anything when numerator and
@@ -285,7 +285,7 @@ class TestIndustryPerformanceColumns(unittest.TestCase):
 
     def test_one_column_per_window_per_enabled_scope(self):
         offsets = context_windows(24, 12)
-        # One ratio per window, plus one volatility column, plus breadth for
+        # One ratio per window, plus one volatility column, plus share_members_up for
         # market only.
         market_only, _ = self._build(include_industry_context=False)
         self.assertEqual(len(market_only), len(offsets) + 3)
@@ -297,8 +297,8 @@ class TestIndustryPerformanceColumns(unittest.TestCase):
         # uncertainty head. Industry's version varies within a bar, so unlike
         # the market ratio columns it can also affect rank.
         cols, _joins = self._build()
-        for name in ("market_cv_close", "market_return_dispersion",
-                     "industry_cv_close", "industry_return_dispersion"):
+        for name in ("market_avg_member_cv_close", "market_member_return_cv",
+                     "industry_avg_member_cv_close", "industry_member_return_cv"):
             with self.subTest(column=name):
                 self.assertEqual(sum(c.endswith(f"AS {name}") for c in cols), 1)
 
@@ -307,13 +307,13 @@ class TestIndustryPerformanceColumns(unittest.TestCase):
         # volatility, same as the ratios.
         cols, _joins = self._build()
         for col in cols:
-            if col.endswith(("_cv_close", "_return_dispersion")):
+            if col.endswith(("_avg_member_cv_close", "_member_return_cv")):
                 with self.subTest(col=col):
-                    self.assertIn(f"n_companies >= {MIN_CONTEXT_GROUP_SIZE}", col)
+                    self.assertIn(f"n_members >= {MIN_CONTEXT_GROUP_SIZE}", col)
 
-    def test_breadth_is_emitted_once_not_per_window(self):
+    def test_share_members_up_is_emitted_once_not_per_window(self):
         cols, _joins = self._build()
-        self.assertEqual(sum("market_breadth" in c for c in cols), 1)
+        self.assertEqual(sum("market_share_members_up" in c for c in cols), 1)
 
     def test_both_flags_off_yields_nothing(self):
         cols, joins = self._build(
@@ -344,8 +344,8 @@ class TestContextResidualColumns(unittest.TestCase):
         # if these columns ever stop being ratios near 1.
         cols = construct_context_residual_columns(24, 12, include_market_context=True)
         self.assertIn(
-            "close_ratio_lag_24 / NULLIF(market_close_ratio_lag_24, 0)"
-            " AS rel_market_close_ratio_lag_24",
+            "close_ratio_lag_24 / NULLIF(market_avg_close_ratio_lag_24, 0)"
+            " AS rel_market_avg_close_ratio_lag_24",
             cols,
         )
 
@@ -400,15 +400,15 @@ class TestContextInTheGeneratedQuery(unittest.TestCase):
         # because its sector rose from one that rose on its own.
         sql, _ = construct_query("hour", **self.KWARGS)
         self.assertIn("close_ratio_lag_24", sql)
-        self.assertIn("industry_close_ratio_lag_24", sql)
-        self.assertIn("market_close_ratio_lag_24", sql)
+        self.assertIn("industry_avg_close_ratio_lag_24", sql)
+        self.assertIn("market_avg_close_ratio_lag_24", sql)
 
     def test_residuals_do_not_reach_the_generated_query(self):
         # Arrange - they are a linear combination of two of the three above, so
         # a single linear layer reproduces them for free.
         sql, _ = construct_query("hour", **self.KWARGS)
-        self.assertNotIn("rel_market_close_ratio_lag_24", sql)
-        self.assertNotIn("rel_industry_close_ratio_lag_24", sql)
+        self.assertNotIn("rel_market_avg_close_ratio_lag_24", sql)
+        self.assertNotIn("rel_industry_avg_close_ratio_lag_24", sql)
 
     def test_flags_off_removes_every_trace(self):
         sql, _ = construct_query(

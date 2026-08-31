@@ -579,7 +579,7 @@ def construct_industry_performance_columns(
     if include_market_context:
         joins.append(_context_join("mkt", "market", "0"))
         columns += _scope_columns("mkt", "market", offsets)
-        columns.append(f"{_group_guard('mkt')} THEN mkt.breadth END AS market_breadth")
+        columns.append(f"{_group_guard('mkt')} THEN mkt.share_members_up END AS market_share_members_up")
 
     if include_industry_context:
         joins.append(_context_join("ip", "office", "i.office_id"))
@@ -590,7 +590,7 @@ def construct_industry_performance_columns(
 
 def _group_guard(alias: str) -> str:
     """Return the CASE prefix that nulls a scope with too few contributing members."""
-    return f"CASE WHEN {alias}.n_companies >= {MIN_CONTEXT_GROUP_SIZE}"
+    return f"CASE WHEN {alias}.n_members >= {MIN_CONTEXT_GROUP_SIZE}"
 
 
 def _context_join(alias: str, scope: str, scope_id: str) -> str:
@@ -619,8 +619,8 @@ def _scope_columns(alias: str, prefix: str, offsets: List[int]) -> List[str]:
     """Return the ratio and dispersion columns per lookback for a single scope.
 
     Emits one ratio per lookback plus two volatility columns, which measure
-    different things and move independently. mean_cv_close is the members' own
-    within-hour choppiness, averaged. return_dispersion is how far their returns
+    different things and move independently. avg_member_cv_close is the members' own
+    within-hour choppiness, averaged. member_return_cv is how far their returns
     spread around each other, so it says how much of the move was idiosyncratic
     rather than shared. Both feed the uncertainty head rather than the direction,
     and for industry scopes both vary within a bar, so unlike the market ratios
@@ -635,16 +635,16 @@ def _scope_columns(alias: str, prefix: str, offsets: List[int]) -> List[str]:
         One ratio column per offset, plus two volatility columns.
     """
     columns = [
-        f"{_group_guard(alias)} THEN {alias}.ret_lag_{offset} END"
-        f" AS {prefix}_close_ratio_lag_{offset}"
+        f"{_group_guard(alias)} THEN {alias}.avg_close_ratio_lag_{offset} END"
+        f" AS {prefix}_avg_close_ratio_lag_{offset}"
         for offset in offsets
     ]
     columns.append(
-        f"{_group_guard(alias)} THEN {alias}.mean_cv_close END AS {prefix}_cv_close"
+        f"{_group_guard(alias)} THEN {alias}.avg_member_cv_close END AS {prefix}_avg_member_cv_close"
     )
     columns.append(
-        f"{_group_guard(alias)} THEN {alias}.return_dispersion END"
-        f" AS {prefix}_return_dispersion"
+        f"{_group_guard(alias)} THEN {alias}.member_return_cv END"
+        f" AS {prefix}_member_return_cv"
     )
     return columns
 
@@ -708,13 +708,13 @@ def construct_context_residual_columns(
         own = f"close_ratio_lag_{offset}"
         if include_market_context:
             columns.append(
-                f"{own} / NULLIF(market_close_ratio_lag_{offset}, 0)"
-                f" AS rel_market_close_ratio_lag_{offset}"
+                f"{own} / NULLIF(market_avg_close_ratio_lag_{offset}, 0)"
+                f" AS rel_market_avg_close_ratio_lag_{offset}"
             )
         if include_industry_context:
             columns.append(
-                f"{own} / NULLIF(industry_close_ratio_lag_{offset}, 0)"
-                f" AS rel_industry_close_ratio_lag_{offset}"
+                f"{own} / NULLIF(industry_avg_close_ratio_lag_{offset}, 0)"
+                f" AS rel_industry_avg_close_ratio_lag_{offset}"
             )
     return columns
 

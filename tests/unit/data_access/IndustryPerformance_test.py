@@ -22,6 +22,7 @@ from src.data_access.IndustryPerformance import (
     _CREATE_TABLE,
     build_member_returns_cte,
     build_update_query,
+    value_column_names,
     lag_log_return_cap,
     lag_span_cap,
 )
@@ -55,7 +56,7 @@ class TestSchema(unittest.TestCase):
     def test_a_column_exists_for_every_lag(self):
         for k in range(1, MAX_LAG + 1):
             with self.subTest(lag=k):
-                self.assertIn(f"ret_lag_{k} REAL", _CREATE_TABLE)
+                self.assertIn(f"avg_close_ratio_lag_{k} REAL", _CREATE_TABLE)
 
 
 class TestCaps(unittest.TestCase):
@@ -195,13 +196,13 @@ class TestUpdateQuery(unittest.TestCase):
         # meaningful residual rather than a comparison of two different things.
         for k in range(1, MAX_LAG + 1):
             with self.subTest(lag=k):
-                self.assertIn(f"AVG(ret_{k}) AS ret_lag_{k}", self.sql)
+                self.assertIn(f"AVG(ret_{k}) AS avg_close_ratio_lag_{k}", self.sql)
 
     def test_member_count_reflects_contributors_not_rows(self):
         # Arrange - MIN_GROUP_SIZE downstream needs the number of members that
         # actually produced a return, not the number of companies present.
-        self.assertIn("COUNT(ret_1) AS n_companies", self.sql)
-        self.assertNotIn("COUNT(*) AS n_companies", self.sql)
+        self.assertIn("COUNT(ret_1) AS n_members", self.sql)
+        self.assertNotIn("COUNT(*) AS n_members", self.sql)
 
     def test_upsert_keys_on_every_primary_key_column(self):
         # Arrange - a partial conflict target would insert duplicates rather
@@ -211,8 +212,8 @@ class TestUpdateQuery(unittest.TestCase):
     def test_every_non_key_column_is_refreshed_on_conflict(self):
         # Arrange - a column left out of the update would keep a stale value
         # forever, which no re-run would repair.
-        for col in ["n_companies", "breadth"] + [
-            f"ret_lag_{k}" for k in range(1, MAX_LAG + 1)
+        for col in ["n_members", "share_members_up"] + [
+            f"avg_close_ratio_lag_{k}" for k in range(1, MAX_LAG + 1)
         ]:
             with self.subTest(column=col):
                 self.assertIn(f"{col} = excluded.{col}", self.sql)
@@ -312,7 +313,7 @@ class TestMemberVolatility(unittest.TestCase):
         # query reads anyway. Deriving a cross-sectional dispersion per lookback
         # instead cost 24 columns and made the writer ~40% slower for a
         # different quantity than was asked for.
-        self.assertIn("AS mean_cv_close", self.sql)
+        self.assertIn("AS avg_member_cv_close", self.sql)
 
     def test_implausible_member_volatility_is_excluded(self):
         # Arrange - cv_close above 1.0 means an hour where the price moved as
@@ -323,15 +324,15 @@ class TestMemberVolatility(unittest.TestCase):
         # Arrange - twice each, once per UNION branch (market and office).
         # Deriving these per lookback instead cost 24 columns apiece and made
         # the writer ~40% slower.
-        self.assertEqual(self.sql.count("AS mean_cv_close"), 2)
-        self.assertEqual(self.sql.count("AS return_dispersion"), 2)
+        self.assertEqual(self.sql.count("AS avg_member_cv_close"), 2)
+        self.assertEqual(self.sql.count("AS member_return_cv"), 2)
 
     def test_cross_sectional_dispersion_is_stored_too(self):
-        # Arrange - measures a different thing from mean_cv_close and moves
+        # Arrange - measures a different thing from avg_member_cv_close and moves
         # independently of it: members can be choppy inside the hour yet all
         # end it at the same return, or glide smoothly to very different ones.
         # Measured correlation between the two is 0.61 across industry bars.
-        self.assertIn("AS return_dispersion", self.sql)
+        self.assertIn("AS member_return_cv", self.sql)
         self.assertIn("AVG(ret_1 * ret_1)", self.sql)
 
     def test_the_dispersion_sqrt_is_guarded_against_cancellation(self):
@@ -343,10 +344,71 @@ class TestMemberVolatility(unittest.TestCase):
     def test_dispersion_is_scale_free(self):
         # Arrange - divided by the mean, like cv_close, so it is comparable
         # across scopes with different return levels.
-        self.assertIn("/ AVG(ret_1) END) AS return_dispersion", self.sql)
+        self.assertIn("/ AVG(ret_1) END) AS member_return_cv", self.sql)
 
     def test_it_is_refreshed_on_conflict(self):
-        self.assertIn("mean_cv_close = excluded.mean_cv_close", self.sql)
+        self.assertIn("avg_member_cv_close = excluded.avg_member_cv_close", self.sql)
+
+
+class TestSchemaMigration(unittest.IsolatedAsyncioTestCase):
+
+    @staticmethod
+    def _dao(existing_columns):
+        from unittest.mock import AsyncMock, MagicMock
+
+        from src.data_access.IndustryPerformance import IndustryPerformance
+
+        db = MagicMock()
+        db.execute_query = AsyncMock(
+            side_effect=lambda q, *a, **k: (
+                [(i, name, "REAL", 0, None, 0) for i, name in enumerate(existing_columns)]
+                if "PRAGMA" in q else []
+            )
+        )
+        dao = IndustryPerformance(db)
+        dao.table_exists = AsyncMock(return_value=True)
+        dao.get_column_names = AsyncMock()
+        return dao, db
+
+    async def test_a_pre_rename_table_is_dropped(self):
+        # Arrange - the old schema named these ret_lag_N and n_companies.
+        # Adding the new columns alongside would leave the old ones holding the
+        # only populated data, so the whole row set would read as NULL while
+        # looking present.
+        dao, db = self._dao(["date", "hour", "scope", "scope_id", "n_companies",
+                             "breadth", "ret_lag_1"])
+
+        # Act
+        await dao.init2()
+
+        # Assert
+        queries = [c[0][0] for c in db.execute_query.call_args_list]
+        self.assertTrue(any("DROP TABLE IndustryPerformance" in q for q in queries))
+
+    async def test_a_current_table_is_left_alone(self):
+        # Arrange - dropping on every startup would discard a 40-minute rebuild.
+        dao, db = self._dao(value_column_names() + ["date", "hour", "scope", "scope_id"])
+
+        # Act
+        await dao.init2()
+
+        # Assert
+        queries = [c[0][0] for c in db.execute_query.call_args_list]
+        self.assertFalse(any("DROP TABLE" in q for q in queries))
+
+    async def test_a_missing_column_is_added_without_dropping(self):
+        # Arrange - raising MAX_LAG or adding a statistic should be additive.
+        current = value_column_names() + ["date", "hour", "scope", "scope_id"]
+        current.remove("member_return_cv")
+        dao, db = self._dao(current)
+
+        # Act
+        await dao.init2()
+
+        # Assert
+        queries = [c[0][0] for c in db.execute_query.call_args_list]
+        self.assertFalse(any("DROP TABLE" in q for q in queries))
+        self.assertTrue(any("ADD COLUMN member_return_cv" in q for q in queries))
 
 
 if __name__ == "__main__":
