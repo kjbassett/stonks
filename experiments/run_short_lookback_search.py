@@ -17,10 +17,19 @@ target_offset is pinned to 1. It is wall-clock hours rather than bars, so the
 from a Friday afternoon -- roughly seven hours of actual trading. 1 is genuinely
 the next hourly bar, which is the horizon a three-bar lookback is about.
 
+Training schedule is the change under test. Every organism in every previous
+run early-stopped a third of the way into epoch 1, because patience counts
+validation passes rather than epochs: at 250 batches a pass, a patience of 20
+covered a fifth of an epoch. Patience now spans a full pass over the data and
+the validation signal is quieter than the gaps it judges (0.79% against 1.44%).
+
 Cost: pinning target_offset collapses the data pipeline to a single branch, so
-this run costs 1 pipeline and 8 trainings against the previous 3 and 8.
-Generation 2 resumes from generation 1's checkpoints, and now also carries the
-best organism forward without retraining it, so it costs at most 7 backtests.
+this run costs 1 pipeline and 8 trainings. Each training is expected to take
+3-5x longer than before, which is the point. Generation 2 resumes from
+generation 1's checkpoints and carries the best organism forward without
+retraining it.
+
+Only the winning organism is kept, and the temp tree is removed afterwards.
 
 Requires IndustryPerformance to be populated over the same window. Run
 update_industry_performance first; the columns join as NULL otherwise, and
@@ -45,7 +54,7 @@ from src.prediction.genetic_algorithm import run_genetic_algorithm
 WINDOW_DAYS = 180
 POP_SIZE = 8
 GENERATIONS = 2
-RUN_NAME = "short_lookback_offset1_180d"
+RUN_NAME = "trained_schedule_offset1_180d"
 
 _log = logging.getLogger("run_short_lookback_search")
 
@@ -60,7 +69,11 @@ async def main() -> None:
             max_timestamp=0,
             log_states="false",
             organisms_dir="H:/organisms",
-            save_organisms="all",
+            # Only the winner is kept. Saving every organism, plus the temp tree
+            # holding each one's full state, was costing hundreds of GB per run
+            # for branches whose scores the generation metrics already record.
+            save_organisms="best",
+            cleanup_temp=True,
             pop_size=POP_SIZE,
             generations=GENERATIONS,
             notes=(
