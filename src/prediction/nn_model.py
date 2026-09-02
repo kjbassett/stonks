@@ -16,7 +16,7 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
-from src.ml_diagnostics.checks import _compute_classification_metrics
+from src.ml_diagnostics.checks import compute_classification_metrics
 
 # Max L2 norm for gradient clipping during training.
 MAX_GRAD_NORM = 1.0
@@ -415,7 +415,7 @@ async def _run_validation(
     var_p90 = float(np.percentile(predictions["variance"], 90))
     var_max = float(np.max(predictions["variance"]))
     optimal_var = mse / var_mean
-    m = _compute_classification_metrics(predictions)
+    m = compute_classification_metrics(predictions)
     _log.info(
         "%s=%.4f | MSE=%.4f | optimality=%.4f (ideal≈1) | "
         "var: mean=%.4e p90=%.4e max=%.4e | "

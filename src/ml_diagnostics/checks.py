@@ -178,7 +178,7 @@ def check_loss_spikes(
     return results
 
 
-def _compute_classification_metrics(predictions: pd.DataFrame) -> dict:
+def compute_classification_metrics(predictions: pd.DataFrame) -> dict:
     """Compute binary classification metrics treating prediction > 0 as positive.
 
     Args:
@@ -186,7 +186,12 @@ def _compute_classification_metrics(predictions: pd.DataFrame) -> dict:
 
     Returns:
         Dict of TP/FP/TN/FN percentages, precision, recall, accuracy, f1_score.
+        Empty when there is nothing to score, including when 'target' is absent
+        -- live predictions have no outcome yet, and scoring them is a question
+        without an answer rather than an error.
     """
+    if not {"prediction", "target"}.issubset(predictions.columns):
+        return {}
     df = predictions[["prediction", "target"]].dropna()
     if df.empty:
         return {}
@@ -266,5 +271,5 @@ def run_data_quality_checks(
         "summary": _summarize(feature_report, loss_report),
     }
     if predictions is not None:
-        result["classification_metrics"] = _compute_classification_metrics(predictions)
+        result["classification_metrics"] = compute_classification_metrics(predictions)
     return result

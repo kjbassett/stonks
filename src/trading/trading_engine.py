@@ -5,6 +5,7 @@ from collections import defaultdict
 from datetime import date, datetime, timezone
 from typing import Dict, List, Optional, Tuple
 
+from src.ml_diagnostics.checks import compute_classification_metrics
 from src.trading.brokers.base_broker import BaseBroker, TradeResult
 from src.trading.brokers.paper_broker import PaperBroker
 from src.trading.portfolio import Position
@@ -84,6 +85,7 @@ class TradingEngine:
         self._intraday_sells: defaultdict = defaultdict(int)
         self._trade_log: list = []
         self._equity_curve: list = []
+        self._selected_predictions: list = []
         self._last_tick_ts: Optional[float] = None
         self._warned_pdt_blocked_stop_loss: set = set()
 
@@ -471,6 +473,7 @@ class TradingEngine:
         self._needs_liquidation = False
         self._trade_log = []
         self._equity_curve = []
+        self._selected_predictions = []
         self._last_tick_ts = None
         await self.restore_intraday_state()
 
@@ -507,6 +510,11 @@ class TradingEngine:
 
             df_ts = self.df[self.df["timestamp"] == ts].copy()
             df_ts["portfolio_weight"] = self.policy.apply(df_ts)
+            # Captured here, one rebalance at a time, because the selection
+            # rules rank within a timestamp: top_fraction and drop_worst applied
+            # to the whole frame at once would pick a different set than the
+            # backtest actually held.
+            self._selected_predictions.append(df_ts[df_ts["portfolio_weight"] > 0])
             equity = await self.broker.get_equity()
             await self._run_rebalance(df_ts, equity, trade_date)
             if adapt_policy:
@@ -521,7 +529,25 @@ class TradingEngine:
             "fees_paid": self.broker.get_fees_paid(),
             "trade_log": self._trade_log,
             "equity_curve": self._equity_curve,
+            "selected_predictions": self.selected_predictions(),
         }
+
+    def selected_predictions(self) -> pd.DataFrame:
+        """The prediction rows the policy allocated weight to, across the run.
+
+        The whole validation set measures the network; this measures the slice
+        of it the strategy actually put money on, which is the only part whose
+        accuracy shows up in the equity curve.
+
+        Returns:
+            The selected rows with their portfolio_weight, or an empty frame
+            with the prediction columns when nothing was ever selected.
+        """
+        frames = [frame for frame in self._selected_predictions if not frame.empty]
+        if not frames:
+            columns = list(self.df.columns) + ["portfolio_weight"] if self.df is not None else []
+            return pd.DataFrame(columns=columns)
+        return pd.concat(frames, ignore_index=True)
 
     @staticmethod
     def _parse_prediction_ts(df_ts: pd.DataFrame) -> Optional[datetime]:
@@ -723,7 +749,7 @@ async def train_trading_policy(
     weighting_rule: str = "equal",
     weighting_aggressiveness: float = 1.0,
     max_position_weight: float = 0.25,
-) -> Tuple[StrategyPolicy, float, pd.DataFrame, pd.DataFrame]:
+) -> Tuple[StrategyPolicy, float, pd.DataFrame, pd.DataFrame, dict]:
     """
     Train a trading policy via market simulation.
 
@@ -736,6 +762,10 @@ async def train_trading_policy(
         trade_log: DataFrame of filled trades with columns ts, date, symbol,
             direction, shares, price, value, trigger
         bar_returns: DataFrame of the return realised over each bar
+        selected_metrics: classification metrics over only the predictions the
+            policy allocated weight to. The whole-validation figure measures the
+            network; this measures the slice that reached the equity curve, and
+            the gap between them is what the selection rules are worth.
     """
     policy = StrategyPolicy(
         build_selection_rule(
@@ -753,6 +783,7 @@ async def train_trading_policy(
         score_per_day(result["total_equity"], predictions, result["equity_curve"]),
         pd.DataFrame(result["trade_log"]),
         to_bar_returns(result["equity_curve"]),
+        compute_classification_metrics(result["selected_predictions"]),
     )
 
 

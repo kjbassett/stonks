@@ -50,9 +50,18 @@ def make_prices(symbols=("AAA", "BBB"), n_bars=6, start_price=10.0, drift=0.01):
     return pd.DataFrame(rows)
 
 
-def make_predictions(prices, predictions_by_symbol):
-    """Attach a fixed prediction and variance to every price row."""
+def make_predictions(prices, predictions_by_symbol, targets_by_symbol=None):
+    """Attach a fixed prediction, variance and outcome to every price row.
+
+    Args:
+        prices: The price frame to build on.
+        predictions_by_symbol: What the model predicted for each symbol.
+        targets_by_symbol: What actually happened. Omitted when the test does
+            not score the predictions -- live predictions have no target either.
+    """
     frame = prices.copy()
+    if targets_by_symbol is not None:
+        frame["target"] = frame["symbol"].map(targets_by_symbol)
     frame["prediction"] = frame["symbol"].map(predictions_by_symbol)
     frame["variance"] = 0.001
     return frame
@@ -232,6 +241,101 @@ class TestBacktestPolicy(unittest.IsolatedAsyncioTestCase):
             )
 
 
+class TestSelectedPredictions(unittest.IsolatedAsyncioTestCase):
+    """Metrics over the predictions the strategy actually put money on.
+
+    The whole-validation figure measures the network. This measures the slice
+    that reached the equity curve, which is the part whose accuracy the returns
+    depend on -- and the gap between the two is what the selection rules buy.
+    """
+
+    def setUp(self):
+        patcher = patch("src.trading.trading_engine.config", TRADING_CONFIG)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.prices = make_prices()
+
+    def predictions(self, predicted, actual=None):
+        return make_predictions(self.prices, predicted, actual)
+
+    async def _backtest(self, predictions, policy=None):
+        return await backtest_policy(
+            predictions, self.prices,
+            policy or StrategyPolicy(PositivePredictionRule(), EqualWeight()),
+            rebalance_interval_hours=1.0, allow_intraday=True,
+        )
+
+    async def test_only_the_selected_rows_are_returned(self):
+        # Arrange - BBB is predicted to fall, so PositivePredictionRule gives it
+        # no weight and it never reaches the portfolio.
+        result = await self._backtest(
+            self.predictions({"AAA": 0.02, "BBB": -0.03}))
+        # Assert
+        self.assertEqual(set(result["selected_predictions"]["symbol"]), {"AAA"})
+
+    async def test_each_selected_row_carries_its_weight(self):
+        result = await self._backtest(self.predictions({"AAA": 0.02, "BBB": 0.03}))
+        # Assert
+        selected = result["selected_predictions"]
+        self.assertIn("portfolio_weight", selected.columns)
+        self.assertTrue((selected["portfolio_weight"] > 0).all())
+
+    async def test_a_strategy_that_selects_nothing_returns_an_empty_frame(self):
+        # Arrange - an edge case that would otherwise raise inside concat.
+        result = await self._backtest(
+            self.predictions({"AAA": -0.02, "BBB": -0.03}))
+        # Assert
+        self.assertTrue(result["selected_predictions"].empty)
+
+    async def test_selection_is_applied_one_rebalance_at_a_time(self):
+        # Arrange - top_fraction ranks within a timestamp. Applied to the whole
+        # frame at once it would keep the best rows overall, which is a
+        # different set than the backtest held.
+        result = await self._backtest(
+            self.predictions({"AAA": 0.02, "BBB": 0.03}),
+            StrategyPolicy(TopFractionRule(keep_fraction=0.5), EqualWeight()),
+        )
+        # Assert - one of two symbols per rebalance, not one row in total
+        selected = result["selected_predictions"]
+        self.assertGreater(selected["timestamp"].nunique(), 1)
+        counts = selected.groupby("timestamp").size()
+        self.assertTrue((counts == 1).all())
+
+    async def test_the_metrics_score_only_what_was_held(self):
+        # Arrange - AAA is predicted up and rises; BBB is predicted down. Only
+        # AAA is ever held, so every scored row is a true positive, even though
+        # the model was wrong about BBB half the time.
+        _, _, _, _, metrics = await train_trading_policy(
+            self.predictions({"AAA": 0.02, "BBB": -0.03},
+                             {"AAA": 0.05, "BBB": 0.05}),
+            self.prices, rebalance_interval_hours=1.0, allow_intraday=True,
+        )
+        # Assert
+        self.assertEqual(metrics["true_positive_pct"], 1.0)
+        self.assertEqual(metrics["precision"], 1.0)
+
+    async def test_a_wrong_selection_shows_up_as_a_false_positive(self):
+        # Arrange - the measure has to be able to fail, or it is decoration.
+        _, _, _, _, metrics = await train_trading_policy(
+            self.predictions({"AAA": 0.02, "BBB": -0.03},
+                             {"AAA": -0.05, "BBB": 0.05}),
+            self.prices, rebalance_interval_hours=1.0, allow_intraday=True,
+        )
+        # Assert
+        self.assertEqual(metrics["false_positive_pct"], 1.0)
+        self.assertEqual(metrics["precision"], 0.0)
+
+    async def test_predictions_without_an_outcome_score_to_nothing(self):
+        # Arrange - live predictions have no target yet. That is a question
+        # without an answer, not an error.
+        _, _, _, _, metrics = await train_trading_policy(
+            self.predictions({"AAA": 0.02, "BBB": 0.03}),
+            self.prices, rebalance_interval_hours=1.0, allow_intraday=True,
+        )
+        # Assert
+        self.assertEqual(metrics, {})
+
+
 class TestTrainTradingPolicy(unittest.IsolatedAsyncioTestCase):
 
     def setUp(self):
@@ -250,7 +354,7 @@ class TestTrainTradingPolicy(unittest.IsolatedAsyncioTestCase):
     async def test_it_reports_bar_returns_alongside_the_score(self):
         # Arrange - the score is a per-day summary; the run is judged on the
         # bar returns it actually realised.
-        policy, score, trade_log, bars = await self._train()
+        policy, score, trade_log, bars, _ = await self._train()
         # Assert
         self.assertIsInstance(bars, pd.DataFrame)
         self.assertIn("bar_return", bars.columns)
@@ -258,7 +362,7 @@ class TestTrainTradingPolicy(unittest.IsolatedAsyncioTestCase):
 
     async def test_the_named_selection_rule_is_the_one_that_runs(self):
         # Arrange - the whole point of the genes is that they reach the policy.
-        policy, _, _, _ = await self._train(
+        policy, _, _, _, _ = await self._train(
             selection_rule="top_fraction", keep_fraction=0.5
         )
         # Assert
@@ -266,11 +370,11 @@ class TestTrainTradingPolicy(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(policy.selection_rule.keep_fraction, 0.5)
 
     async def test_the_named_weighting_rule_is_the_one_that_runs(self):
-        policy, _, _, _ = await self._train(weighting_rule="inverse_variance")
+        policy, _, _, _, _ = await self._train(weighting_rule="inverse_variance")
         self.assertEqual(type(policy.weighting_rule).__name__, "InverseVarianceWeight")
 
     async def test_the_position_cap_reaches_the_policy(self):
-        policy, _, _, _ = await self._train(max_position_weight=0.05)
+        policy, _, _, _, _ = await self._train(max_position_weight=0.05)
         self.assertEqual(policy.max_position_weight, 0.05)
 
     async def test_an_unknown_selection_rule_is_rejected(self):
