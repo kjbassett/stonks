@@ -154,10 +154,39 @@ async def run_genetic_algorithm(
         save_organisms=save_organisms,
         cleanup_temp=cleanup_temp,
     )
-    # ModelTuner.run saves the winning organism itself, on both paths.
-    model = await mt.run(run_name, log_states=_parse_log_states(log_states))
+    # The summary carries every organism of every generation. It is the only
+    # record of the losing ones once save_organisms="best" prunes their folders.
+    model, summary = await mt.run(run_name, log_states=_parse_log_states(log_states))
+    run_dao = dao_manager.get_dao("TrainingRun")
+    run_id = await run_dao.start(
+        run_name,
+        summary["version"],
+        pop_size=summary.get("pop_size"),
+        generations=summary.get("generations"),
+        notes=notes,
+        started_at=summary.get("started_at"),
+    )
+    await log_population(run_id, summary)
+    # Logged separately from the rest of the population because it is the only
+    # organism still hydrated -- its data quality report, predictions and
+    # trading metrics are all in memory, and the losers' are not.
     # ModelTuner.score_fitness populates both model.score and model.fitness.
-    await log_organism_version(model, fitness=model.fitness, notes=notes)
+    await log_organism_version(
+        model,
+        fitness=model.fitness,
+        training_run_id=run_id,
+        generation=summary["best"]["generation"],
+        organism_index=summary["best"]["organism_index"],
+        is_winner=True,
+    )
+    await run_dao.finish(run_id, finished_at=summary.get("finished_at"))
+    _log.info(
+        "Logged training run %s (%s): %s organisms, winner scored %s",
+        run_name, summary["version"],
+        sum(len(g["organisms"]) for g in summary["generations_detail"]),
+        summary["best"]["score"],
+    )
+    return run_id
 
 
 @plugin()
@@ -203,9 +232,20 @@ async def run_short_genetic_algorithm(
     # regardless of when/whether the organism is saved.
     model.score = result
     model.save()
+    # A run of one, but still a run: without a row here the organism's Model
+    # row would carry a dangling NULL training_run_id and its notes would have
+    # nowhere to live.
+    resolved_version = model.folder.rsplit("/", 1)[-1]
+    run_dao = dao_manager.get_dao("TrainingRun")
+    run_id = await run_dao.start(
+        model.name, resolved_version, pop_size=1, generations=1, notes=notes
+    )
     # No ModelTuner involved on this path, so there's no population to compute a
     # relative fitness against — log None rather than the object's stale default (0).
-    await log_organism_version(model, fitness=None, notes=notes)
+    await log_organism_version(
+        model, fitness=None, training_run_id=run_id, is_winner=True
+    )
+    await run_dao.finish(run_id)
     _log.info("GA run complete: %s", result)
 
 
@@ -238,11 +278,65 @@ async def backfill_model_version(
     model.score = None
     if notes is None:
         notes = "Backfilled from on-disk organism data; predates Model-logging feature."
-    return await log_organism_version(model, fitness=None, notes=notes)
+    run_dao = dao_manager.get_dao("TrainingRun")
+    run_id = await run_dao.start(name, version, notes=notes)
+    return await log_organism_version(
+        model, fitness=None, training_run_id=run_id, is_winner=True
+    )
 
 
-async def log_organism_version(model, fitness: float | None, notes: str = None) -> int:
-    """Persist a saved organism's score/hyperparameters/diff to the Model table.
+async def log_population(run_id: int, summary: dict) -> int:
+    """Record every organism of every generation of a finished run.
+
+    Losing organisms have no hydrated knowledge -- only the winner is loaded
+    back -- so these rows carry score, fitness and hyperparameters and nothing
+    else. That is the whole point: their folders are pruned once the run ends,
+    and without these rows a population of eight leaves one surviving result and
+    seven that never existed.
+
+    The winner is skipped here and logged by log_organism_version, which has its
+    metrics.
+
+    Args:
+        run_id: The TrainingRun these organisms belong to.
+        summary: ModelTuner.run's summary.
+
+    Returns:
+        How many rows were written.
+    """
+    dao = dao_manager.get_dao("Model")
+    best = summary["best"]
+    written = 0
+    for generation in summary["generations_detail"]:
+        for organism in generation["organisms"]:
+            if (organism["generation"], organism["organism_index"]) == (
+                best["generation"], best["organism_index"]
+            ):
+                continue
+            await dao.log_version(
+                summary["run_name"],
+                summary["version"],
+                score=organism["score"],
+                fitness=organism["fitness"],
+                parameters=organism["parameters"],
+                dna_summary=organism["dna"],
+                training_run_id=run_id,
+                generation=organism["generation"],
+                organism_index=organism["organism_index"],
+            )
+            written += 1
+    return written
+
+
+async def log_organism_version(
+    model,
+    fitness: float | None,
+    training_run_id: int | None = None,
+    generation: int | None = None,
+    organism_index: int | None = None,
+    is_winner: bool = False,
+) -> int:
+    """Persist a hydrated organism's score, hyperparameters and metrics.
 
     Args:
         model: The Organism that was just saved (model.save() must already
@@ -250,7 +344,10 @@ async def log_organism_version(model, fitness: float | None, notes: str = None) 
         fitness: Population-relative fitness, or None when this run didn't go
             through ModelTuner (model.fitness would otherwise be a stale
             uninitialized 0, not a real "not applicable" signal).
-        notes: Optional free-text note to attach to this version.
+        training_run_id: The TrainingRun this organism belongs to.
+        generation: 1-based generation, or None outside a tuner run.
+        organism_index: Position in that generation's population.
+        is_winner: True for the organism its run selected.
 
     Returns:
         The new Model row's id.
@@ -272,6 +369,13 @@ async def log_organism_version(model, fitness: float | None, notes: str = None) 
     )
     model_performance = {
         "classification_metrics": classification_metrics,
+        # The same measure over only the predictions the strategy allocated
+        # weight to. classification_metrics scores the network; this scores the
+        # slice that reached the equity curve, and the gap is what the selection
+        # rules are worth.
+        "selected_classification_metrics": knowledge.get(
+            "selected_classification_metrics"
+        ),
         "final_mse": final_mse,
         "warmup_mse": knowledge.get("warmup_mse"),
         "final_nll": knowledge.get("val_loss"),
@@ -286,7 +390,10 @@ async def log_organism_version(model, fitness: float | None, notes: str = None) 
         dna_summary=dna2str(model.dna, model.parameters),
         data_quality_metrics=data_quality_metrics or None,
         model_performance=model_performance,
-        notes=notes,
+        training_run_id=training_run_id,
+        generation=generation,
+        organism_index=organism_index,
+        is_winner=is_winner,
     )
 
 
@@ -445,7 +552,7 @@ def create_model_space(max_timestamp, min_timestamp):
         # Still pinned: news reaches 2.8% of hourly bars, and the search has
         # already zeroed this subnet twice. It is not worth a branch.
         "text_subnet_n_layers": DiscreteOrdinal([0]),  # [0, 1, 2, 3]
-        "text_subnet_width_mult": DiscreteOrdinal([0.29356384717877554]),
+        "text_subnet_width_mult": DiscreteOrdinal([0.3]),
         # --- Post-trunk heads (0 layers = bare nn.Linear) ---
         # Both reopened. The uncertainty head had no capacity at all, which made
         # the two new industry volatility columns unusable for what they are
@@ -936,7 +1043,10 @@ def create_model_space(max_timestamp, min_timestamp):
                     "weighting_aggressiveness": "weighting_aggressiveness",
                     "max_position_weight": "max_position_weight",
                 },
-                "outputs": ["policy", "score", "trade_log", "bar_returns"],
+                "outputs": [
+                    "policy", "score", "trade_log", "bar_returns",
+                    "selected_classification_metrics",
+                ],
                 "run_in_parent_process": True,
             },
             "inference": {

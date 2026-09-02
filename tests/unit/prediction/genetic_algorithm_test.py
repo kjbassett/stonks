@@ -17,9 +17,58 @@ from ezmt.organism import copies_arguments, dna2str
 from src.prediction.genetic_algorithm import (
     POPULATION_SIZE,
     create_model_space,
+    log_population,
     run_genetic_algorithm,
     save_figure,
 )
+
+
+def a_run_summary(scores=((0.1, -0.2), (0.3, 0.05)), best=(2, 0)):
+    """A ModelTuner.run summary over the given per-generation scores.
+
+    Args:
+        scores: One tuple of organism scores per generation.
+        best: (generation, organism_index) of the winner.
+
+    Returns:
+        A summary shaped like the one ModelTuner.run returns.
+    """
+    detail = [
+        {
+            "generation": n + 1,
+            "organisms": [
+                {
+                    "generation": n + 1,
+                    "organism_index": i,
+                    "score": score,
+                    "fitness": 0.5,
+                    "dna": f"gene({i})",
+                    "parameters": {"mode": i},
+                    "folder": f"{n + 1}/{i}",
+                }
+                for i, score in enumerate(generation)
+            ],
+        }
+        for n, generation in enumerate(scores)
+    ]
+    generation, index = best
+    winner = detail[generation - 1]["organisms"][index]
+    return {
+        "run_name": "test_run",
+        "version": "2026-09-01_00-00-00",
+        "started_at": 1000,
+        "finished_at": 2000,
+        "pop_size": len(scores[0]),
+        "generations": len(scores),
+        "goal": "max",
+        "best": {
+            "generation": generation,
+            "organism_index": index,
+            "score": winner["score"],
+            "folder": winner["folder"],
+        },
+        "generations_detail": detail,
+    }
 
 # The gene that first builds a model.
 MODEL_GENE_NAME = "create/load_model"
@@ -419,12 +468,19 @@ class TestSearchSpace(unittest.TestCase):
 class TestModelTunerConfiguration(unittest.IsolatedAsyncioTestCase):
     async def _captured_tuner_kwargs(self) -> dict:
         tuner = MagicMock()
-        tuner.run = AsyncMock(return_value=MagicMock(fitness=0.5))
+        tuner.run = AsyncMock(
+            return_value=(MagicMock(fitness=0.5), a_run_summary()))
         with patch(
             "src.prediction.genetic_algorithm.ModelTuner", return_value=tuner
         ) as tuner_cls, patch(
             "src.prediction.genetic_algorithm.log_organism_version", new=AsyncMock()
-        ):
+        ), patch(
+            "src.prediction.genetic_algorithm.log_population", new=AsyncMock()
+        ), patch(
+            "src.prediction.genetic_algorithm.dao_manager"
+        ) as daos:
+            daos.get_dao.return_value = MagicMock(
+                start=AsyncMock(return_value=7), finish=AsyncMock())
             await run_genetic_algorithm("test_run")
         _, kwargs = tuner_cls.call_args
         return kwargs
@@ -479,6 +535,130 @@ class TestModelTunerConfiguration(unittest.IsolatedAsyncioTestCase):
         # Assert
         self.assertIn("generations", kwargs)
         self.assertGreaterEqual(kwargs["generations"], 1)
+
+
+class TestRecordingTheRun(unittest.IsolatedAsyncioTestCase):
+    """A run's population survives in the database, or not at all.
+
+    save_organisms="best" prunes the losing organisms' folders once a run
+    finishes -- that is what reclaimed 382 GB -- so these rows are the only
+    place a population of eight leaves more than one result.
+    """
+
+    def setUp(self):
+        self.models = MagicMock(log_version=AsyncMock(return_value=1))
+        self.runs = MagicMock(start=AsyncMock(return_value=7), finish=AsyncMock())
+
+    async def _run(self, summary=None, winner=None):
+        """Run the GA against a mocked tuner and mocked DAOs."""
+        summary = summary or a_run_summary()
+        tuner = MagicMock()
+        tuner.run = AsyncMock(
+            return_value=(winner or MagicMock(fitness=0.5), summary))
+        self.logged = AsyncMock()
+        with patch("src.prediction.genetic_algorithm.ModelTuner", return_value=tuner),              patch("src.prediction.genetic_algorithm.log_organism_version", self.logged),              patch("src.prediction.genetic_algorithm.dao_manager") as daos:
+            daos.get_dao.side_effect = lambda name: (
+                self.runs if name == "TrainingRun" else self.models)
+            await run_genetic_algorithm("test_run", notes="a note")
+        return summary
+
+    async def test_the_run_is_opened_with_the_version_the_tuner_stamped(self):
+        # Arrange - the folders on disk are named by it, so a row under any
+        # other version cannot be traced back to them.
+        summary = await self._run()
+        # Assert
+        args, _ = self.runs.start.call_args
+        self.assertEqual(args[1], summary["version"])
+
+    async def test_the_note_goes_on_the_run(self):
+        await self._run()
+        _, kwargs = self.runs.start.call_args
+        self.assertEqual(kwargs["notes"], "a note")
+
+    async def test_every_losing_organism_is_recorded(self):
+        # Arrange - four organisms over two generations, one of them the winner.
+        await self._run()
+        # Assert - the winner is logged separately, with its metrics
+        self.assertEqual(self.models.log_version.await_count, 3)
+
+    async def test_the_winner_is_not_recorded_twice(self):
+        # Arrange - it is the one organism still hydrated, so it goes through
+        # log_organism_version. Writing it here too would violate the key.
+        summary = await self._run()
+        best = summary["best"]
+        positions = [
+            (call.kwargs["generation"], call.kwargs["organism_index"])
+            for call in self.models.log_version.await_args_list
+        ]
+        # Assert
+        self.assertNotIn((best["generation"], best["organism_index"]), positions)
+
+    async def test_losing_organisms_carry_their_score_and_genome(self):
+        # Arrange - all that is recoverable without hydrated knowledge, and all
+        # that a cross-organism comparison needs.
+        await self._run()
+        call = self.models.log_version.await_args_list[0]
+        # Assert
+        self.assertIsNotNone(call.kwargs["score"])
+        self.assertIsNotNone(call.kwargs["dna_summary"])
+        self.assertIsNotNone(call.kwargs["parameters"])
+
+    async def test_losing_organisms_are_not_flagged_as_winners(self):
+        # Arrange - get_id resolves a name through the flag, so a stray one
+        # would hand predict.py a losing model.
+        await self._run()
+        for call in self.models.log_version.await_args_list:
+            with self.subTest(index=call.kwargs["organism_index"]):
+                self.assertFalse(call.kwargs.get("is_winner", False))
+
+    async def test_the_winner_is_logged_at_its_own_position(self):
+        # Arrange - the position is how its folder is found on disk.
+        summary = await self._run()
+        _, kwargs = self.logged.await_args
+        # Assert
+        self.assertTrue(kwargs["is_winner"])
+        self.assertEqual(kwargs["generation"], summary["best"]["generation"])
+        self.assertEqual(kwargs["organism_index"], summary["best"]["organism_index"])
+
+    async def test_every_organism_points_at_the_run(self):
+        await self._run()
+        run_ids = {call.kwargs["training_run_id"]
+                   for call in self.models.log_version.await_args_list}
+        _, kwargs = self.logged.await_args
+        # Assert
+        self.assertEqual(run_ids, {7})
+        self.assertEqual(kwargs["training_run_id"], 7)
+
+    async def test_the_run_is_stamped_finished(self):
+        # Arrange - a NULL finished_at is how a killed run is told from a
+        # completed one.
+        await self._run()
+        self.runs.finish.assert_awaited_once()
+
+    async def test_an_organism_that_never_scored_is_still_recorded(self):
+        # Arrange - a crashed organism is a result about the search space.
+        await self._run(summary=a_run_summary(scores=((0.1, None),), best=(1, 0)))
+        # Assert
+        self.assertEqual(self.models.log_version.await_count, 1)
+
+
+class TestLogPopulation(unittest.IsolatedAsyncioTestCase):
+
+    async def test_it_reports_how_many_it_wrote(self):
+        models = MagicMock(log_version=AsyncMock(return_value=1))
+        with patch("src.prediction.genetic_algorithm.dao_manager") as daos:
+            daos.get_dao.return_value = models
+            written = await log_population(7, a_run_summary())
+        self.assertEqual(written, 3)
+
+    async def test_a_single_organism_run_writes_nothing(self):
+        # Arrange - the only organism is the winner, logged elsewhere.
+        models = MagicMock(log_version=AsyncMock(return_value=1))
+        with patch("src.prediction.genetic_algorithm.dao_manager") as daos:
+            daos.get_dao.return_value = models
+            written = await log_population(
+                7, a_run_summary(scores=((0.5,),), best=(1, 0)))
+        self.assertEqual(written, 0)
 
 
 class TestSaveFigure(unittest.TestCase):
