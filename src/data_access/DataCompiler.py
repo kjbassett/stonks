@@ -57,6 +57,9 @@ TARGET_TYPES = (TARGET_RETURN, TARGET_RISK_ADJUSTED)
 RISK_ADJUSTED_OFFSETS = (1, 7, 21)
 
 # Garman-Klass constant: 2*ln(2) - 1.
+# A bar that no market closure preceded has a gap of zero, not a missing one.
+NO_OVERNIGHT_GAP = 0.0
+
 GARMAN_KLASS_COEFFICIENT = 2.0 * math.log(2.0) - 1.0
 # Parkinson's estimator divides by 4*ln(2).
 PARKINSON_DENOMINATOR = 4.0 * math.log(2.0)
@@ -450,7 +453,16 @@ def construct_company_metrics_columns(aggregation_interval, target_offset):
         # about the name.
         f"{alias}.spread_pct_est",
         f"{alias}.volume_to_hour_of_day_median_ratio",
-        f"{alias}.overnight_gap_pct",
+        # Defined only on the first bar of a trading day, so it is NULL on the
+        # other five or six -- 84% of rows. Those are not missing measurements:
+        # no market closure happened before a midday bar, and the gap really is
+        # zero. Left NULL it would put one NaN in almost every row, land under
+        # filter_out_missing_data's threshold, and reach impute, where MissForest
+        # would fit forests across millions of rows to guess a value that is
+        # definitionally absent. This is the same trap FLAT_BAR_CLOSE_LOCATION
+        # documents for close_location.
+        f"COALESCE({alias}.overnight_gap_pct, {NO_OVERNIGHT_GAP})"
+        f" AS overnight_gap_pct",
     ]
     # The divisor the risk-adjusted target uses, kept as a feature in its own
     # right. It reads only past bars, so it is not a leak -- and the model

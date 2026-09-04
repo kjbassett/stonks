@@ -953,3 +953,31 @@ class TestRiskAdjustmentNeedsAStoredHorizon(unittest.TestCase):
         # Arrange - the two lists are the same object, so they cannot drift.
         from src.data_access.CompanyBarMetrics import RETURN_STD_OFFSETS
         self.assertEqual(RETURN_STD_OFFSETS, RISK_ADJUSTED_OFFSETS)
+
+
+class TestOvernightGapIsNeverMissing(TestNewColumnsAgainstRealRows):
+    """84% of rows have no overnight gap, and that is a value, not a hole."""
+
+    def test_a_midday_bar_reports_no_gap_rather_than_null(self):
+        # Arrange - left NULL this puts one NaN in almost every row, which lands
+        # under filter_out_missing_data's threshold and reaches impute, where
+        # MissForest fits forests across millions of rows to guess something
+        # that definitionally did not happen.
+        frame = self.compile_frame()
+        # Assert
+        self.assertFalse(frame["overnight_gap_pct"].isna().any())
+
+    def test_it_is_zero_where_no_market_closure_preceded_the_bar(self):
+        frame = self.compile_frame()
+        self.assertEqual(frame["overnight_gap_pct"].iloc[0], 0.0)
+
+    def test_a_real_gap_survives_the_fill(self):
+        # Arrange - the fill must not flatten an actual overnight move.
+        self.con.execute(
+            "UPDATE CompanyBarMetrics SET overnight_gap_pct = 0.05"
+            " WHERE date = '2026-01-06' AND hour = 14")
+        self.con.commit()
+        # Act
+        frame = self.compile_frame()
+        # Assert
+        self.assertAlmostEqual(frame.iloc[3]["overnight_gap_pct"], 0.05)
