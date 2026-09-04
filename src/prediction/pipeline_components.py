@@ -114,7 +114,34 @@ async def load_data(
             )
     else:
         embedding_lookup = None
-    return structured_data, embedding_lookup, structured_data[["symbol", "timestamp", "close"]]
+    return structured_data, embedding_lookup, snapshot_price_data(structured_data)
+
+
+# What the paper broker needs to step through prices and charge for fills.
+# spread_pct_est is optional: without it the broker fills at the close for free,
+# which is what every result before it was measured under.
+PRICE_SNAPSHOT_COLS = ["symbol", "timestamp", "close"]
+SPREAD_COL = "spread_pct_est"
+
+
+def snapshot_price_data(structured_data):
+    """Take the columns the broker trades on, before preprocessing alters them.
+
+    Snapshotted rather than derived later because clip_values winsorises the
+    frame in place: taking prices afterwards once produced a per-day return of
+    38811 from clipped closes.
+
+    Args:
+        structured_data: The compiled training frame.
+
+    Returns:
+        A frame of symbol, timestamp, close and, where available, the spread
+        estimate for that bar.
+    """
+    columns = list(PRICE_SNAPSHOT_COLS)
+    if SPREAD_COL in structured_data.columns:
+        columns.append(SPREAD_COL)
+    return structured_data[columns]
 
 
 def load_short_data(file_name):

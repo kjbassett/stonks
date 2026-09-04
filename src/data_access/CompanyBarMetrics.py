@@ -294,9 +294,12 @@ class CompanyBarMetrics(BaseDAO):
         Returns:
             Number of rows written.
         """
+        # query_type is stated because AsyncDatabase decides a query is a read
+        # by looking for a leading SELECT, and this one leads with WITH. Without
+        # it the call returns a rowcount instead of the rows.
         bars = await self.db.execute_query(
             _READ_BARS, (start - LOOKBACK_BUFFER_SECONDS, end),
-            return_type="DataFrame",
+            return_type="DataFrame", query_type="SELECT",
         )
         if bars.empty:
             _log.info("No session bars between %s and %s", start, end)

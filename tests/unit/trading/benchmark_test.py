@@ -15,6 +15,7 @@ from src.trading.strategy import (
     StrategyPolicy,
     TopFractionRule,
 )
+from src.trading.brokers.paper_broker import PaperBroker
 from src.trading.trading_engine import (
     backtest_policy,
     run_naive_benchmark,
@@ -441,3 +442,170 @@ class TestNaiveBenchmark(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestSpreadCost(unittest.IsolatedAsyncioTestCase):
+    """Fills cross the spread, because a real order does.
+
+    Schwab charges no commission on listed stock, so this is the dominant cost
+    of trading and it appears on no fee schedule. Every score measured before
+    this assumed it away.
+    """
+
+    def prices(self, spread=None):
+        frame = make_prices(symbols=("AAA",), n_bars=3)
+        if spread is not None:
+            frame["spread_pct_est"] = spread
+        return frame
+
+    def broker(self, spread=None):
+        return PaperBroker(self.prices(spread), starting_cash=STARTING_CASH)
+
+    async def test_a_buy_fills_above_the_close(self):
+        # Arrange - a buyer lifts the offer, which is above the mid.
+        broker = self.broker(spread=0.01)
+        broker.advance_time()
+        close = await broker.get_price("AAA")
+        # Act
+        result = await broker.fill_order("AAA", 10.0, close)
+        # Assert - half of a 1% spread
+        self.assertAlmostEqual(result.price, close * 1.005)
+
+    async def test_a_sell_fills_below_the_close(self):
+        broker = self.broker(spread=0.01)
+        broker.advance_time()
+        close = await broker.get_price("AAA")
+        await broker.fill_order("AAA", 10.0, close)
+        # Act
+        result = await broker.fill_order("AAA", -10.0, close)
+        # Assert
+        self.assertAlmostEqual(result.price, close * 0.995)
+
+    async def test_a_round_trip_loses_the_whole_spread(self):
+        # Arrange - buying and immediately selling at an unchanged price is not
+        # free; it costs one full spread. That is the cost the strategy pays for
+        # every rebalance it makes.
+        broker = self.broker(spread=0.02)
+        broker.advance_time()
+        close = await broker.get_price("AAA")
+        # Act
+        await broker.fill_order("AAA", 100.0, close)
+        await broker.fill_order("AAA", -100.0, close)
+        # Assert - 100 shares * close * 2%
+        self.assertAlmostEqual(
+            STARTING_CASH - broker.portfolio.cash, 100.0 * close * 0.02, places=6
+        )
+
+    async def test_the_cost_is_tracked_apart_from_fees(self):
+        # Arrange - one is charged by the broker and one by the market, and only
+        # the second scales with how illiquid the traded names are.
+        broker = PaperBroker(self.prices(spread=0.01), starting_cash=STARTING_CASH,
+                             flat_fee=1.0)
+        broker.advance_time()
+        close = await broker.get_price("AAA")
+        # Act
+        await broker.fill_order("AAA", 10.0, close)
+        # Assert
+        self.assertAlmostEqual(broker.get_fees_paid(), 1.0)
+        self.assertGreater(broker.get_spread_paid(), 0.0)
+
+    async def test_a_wider_spread_costs_more(self):
+        costs = []
+        for spread in (0.001, 0.05):
+            broker = self.broker(spread=spread)
+            broker.advance_time()
+            close = await broker.get_price("AAA")
+            await broker.fill_order("AAA", 10.0, close)
+            costs.append(broker.get_spread_paid())
+        # Assert
+        self.assertLess(costs[0], costs[1])
+
+    # --- the regression guard ---
+
+    async def test_a_frame_without_the_column_trades_free(self):
+        # Arrange - costs are opt-in by data, never a silent behaviour change.
+        # This is what makes every earlier result reproducible.
+        broker = self.broker(spread=None)
+        broker.advance_time()
+        close = await broker.get_price("AAA")
+        # Act
+        result = await broker.fill_order("AAA", 10.0, close)
+        # Assert
+        self.assertAlmostEqual(result.price, close)
+        self.assertEqual(broker.get_spread_paid(), 0.0)
+
+    async def test_a_missing_estimate_is_not_charged(self):
+        # Arrange - unknown is not the same as expensive. Inventing a cost for a
+        # bar with no estimate would bias against thinly-covered names.
+        frame = self.prices(spread=0.01)
+        frame.loc[:, "spread_pct_est"] = np.nan
+        broker = PaperBroker(frame, starting_cash=STARTING_CASH)
+        broker.advance_time()
+        close = await broker.get_price("AAA")
+        # Act
+        result = await broker.fill_order("AAA", 10.0, close)
+        # Assert
+        self.assertAlmostEqual(result.price, close)
+
+    async def test_an_unknown_symbol_has_no_spread(self):
+        broker = self.broker(spread=0.01)
+        broker.advance_time()
+        self.assertEqual(await broker.get_spread("NOPE"), 0.0)
+
+    async def test_a_spread_before_any_bar_is_zero(self):
+        # Arrange - the clock has not advanced, so nothing is known yet.
+        broker = self.broker(spread=0.01)
+        self.assertEqual(await broker.get_spread("AAA"), 0.0)
+
+    async def test_the_crossed_price_limits_what_is_affordable(self):
+        # Arrange - a buy capped by cash must be capped against the price it
+        # actually pays, or the fill overdraws the account.
+        broker = PaperBroker(self.prices(spread=0.10), starting_cash=1000.0)
+        broker.advance_time()
+        close = await broker.get_price("AAA")
+        # Act - ask for far more than the cash allows
+        await broker.fill_order("AAA", 10_000.0, close)
+        # Assert
+        self.assertGreaterEqual(broker.portfolio.cash, -1e-6)
+
+
+class TestSpreadReachesTheBacktest(unittest.IsolatedAsyncioTestCase):
+
+    def setUp(self):
+        patcher = patch("src.trading.trading_engine.config", TRADING_CONFIG)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.prices = make_prices()
+        self.predictions = make_predictions(self.prices, {"AAA": 0.02, "BBB": 0.03})
+
+    async def _backtest(self, spread=None):
+        prices = self.prices.copy()
+        if spread is not None:
+            prices["spread_pct_est"] = spread
+        return await backtest_policy(
+            self.predictions, prices,
+            StrategyPolicy(PositivePredictionRule(), EqualWeight()),
+            rebalance_interval_hours=1.0, allow_intraday=True,
+        )
+
+    async def test_the_result_reports_what_the_spread_cost(self):
+        result = await self._backtest(spread=0.01)
+        self.assertIn("spread_paid", result)
+        self.assertGreater(result["spread_paid"], 0.0)
+
+    async def test_charging_the_spread_lowers_the_equity(self):
+        # Arrange - the finding that matters: after this, a lower score is the
+        # expected outcome and does not mean a change failed. Only the naive
+        # benchmark, which pays the same spread, carries across runs.
+        free = await self._backtest(spread=None)
+        costly = await self._backtest(spread=0.02)
+        # Assert
+        self.assertLess(costly["total_equity"], free["total_equity"])
+
+    async def test_a_frame_without_the_column_reproduces_the_old_result(self):
+        # Arrange - the regression guard at the backtest level.
+        without = await self._backtest(spread=None)
+        zeroed = await self._backtest(spread=0.0)
+        # Assert
+        self.assertAlmostEqual(without["total_equity"], zeroed["total_equity"])
+        self.assertEqual(without["spread_paid"], 0.0)

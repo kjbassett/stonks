@@ -455,8 +455,8 @@ class TradingEngine:
 
         Returns
         -------
-        dict with keys: total_equity, policy, broker, fees_paid, trade_log,
-        equity_curve. equity_curve marks each tick at its open, before that
+        dict with keys: total_equity, policy, broker, fees_paid, spread_paid,
+        trade_log, equity_curve, selected_predictions. equity_curve marks each tick at its open, before that
         tick's trades; total_equity is the value after the final tick.
         """
         if self.df is None:
@@ -527,6 +527,7 @@ class TradingEngine:
             "policy": self.policy,
             "broker": self.broker,
             "fees_paid": self.broker.get_fees_paid(),
+            "spread_paid": self.broker.get_spread_paid(),
             "trade_log": self._trade_log,
             "equity_curve": self._equity_curve,
             "selected_predictions": self.selected_predictions(),

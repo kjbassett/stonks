@@ -53,6 +53,14 @@ class BaseBroker(ABC):
     def get_fees_paid(self) -> float:
         """Cumulative fees paid."""
 
+    def get_spread_paid(self) -> float:
+        """Cumulative cost of crossing the bid-ask spread.
+
+        Not abstract: a live broker reports its fills rather than modelling
+        them, so 0.0 means "not separately measured here", not "free".
+        """
+        return 0.0
+
     def advance_time(self) -> Optional[float]:
         """
         Advance to the next simulation timestamp.

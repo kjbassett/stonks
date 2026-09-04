@@ -12,12 +12,21 @@ class PaperBroker(BaseBroker):
     """
     Simulates order execution against a local Portfolio.
 
-    Uses raw_price_data (a DataFrame with columns: symbol, timestamp, close) as
-    the ground truth for prices. Call advance_time() to step the internal clock
-    to the next timestamp in the price history — get_price() then returns the
-    most recent close at or before that timestamp.
+    Uses raw_price_data (a DataFrame with columns: symbol, timestamp, close, and
+    optionally spread_pct_est) as the ground truth for prices. Call
+    advance_time() to step the internal clock to the next timestamp in the price
+    history — get_price() then returns the most recent close at or before that
+    timestamp.
 
-    Fills are assumed immediate at the provided price (no slippage model).
+    Fills are immediate, but no longer free. Where raw_price_data carries
+    spread_pct_est, a buy fills half a spread above the close and a sell half a
+    spread below, because a real order crosses to the other side of the book.
+    Schwab charges no commission on listed stock, so this is the dominant cost
+    of trading and it appears on no fee schedule. It is tracked apart from
+    fees_paid so the two remain legible separately.
+
+    A frame without the column costs nothing to trade, which is what every
+    result before this assumed.
     An asyncio.Lock serialises concurrent fill_order calls so that portfolio
     cash and share counts are never mutated by two coroutines simultaneously.
     """
@@ -37,6 +46,10 @@ class PaperBroker(BaseBroker):
         self._price_index: Dict[str, Tuple[np.ndarray, np.ndarray]] = (
             self._build_price_index(price_history)
         )
+        self._spread_index: Dict[str, Tuple[np.ndarray, np.ndarray]] = (
+            self._build_spread_index(price_history)
+        )
+        self.spread_paid: float = 0.0
         self._all_timestamps: List[float] = self._extract_timestamps(price_history)
         self._ts_index: int = 0
 
@@ -58,6 +71,32 @@ class PaperBroker(BaseBroker):
             index[symbol] = (
                 group["timestamp"].to_numpy(dtype=float),
                 group["close"].to_numpy(dtype=float),
+            )
+        return index
+
+    @staticmethod
+    def _build_spread_index(
+        df: pd.DataFrame,
+    ) -> Dict[str, Tuple[np.ndarray, np.ndarray]]:
+        """Pre-process spread estimates the same way prices are indexed.
+
+        Args:
+            df: raw_price_data, which may or may not carry spread_pct_est.
+
+        Returns:
+            {symbol: (timestamps_array, spreads_array)}, empty when the column
+            is absent so that a frame without it trades free.
+        """
+        index: Dict[str, Tuple[np.ndarray, np.ndarray]] = {}
+        if df is None or df.empty or "spread_pct_est" not in df.columns:
+            return index
+        for symbol, group in df.groupby("symbol"):
+            group = group.sort_values("timestamp")
+            index[symbol] = (
+                group["timestamp"].to_numpy(dtype=float),
+                # A missing estimate means unknown, and charging an unknown cost
+                # would be inventing one. Absent is free, same as no column.
+                group["spread_pct_est"].fillna(0.0).to_numpy(dtype=float),
             )
         return index
 
@@ -94,6 +133,38 @@ class PaperBroker(BaseBroker):
             return None
         return float(closes[idx])
 
+    async def get_spread(self, symbol: str) -> float:
+        """Return the estimated proportional spread at or before _current_ts.
+
+        Args:
+            symbol: Ticker to look up.
+
+        Returns:
+            The estimate, or 0.0 when the symbol, the bar or the whole column
+            is missing -- an unknown cost is not charged.
+        """
+        if symbol not in self._spread_index:
+            return 0.0
+        timestamps, spreads = self._spread_index[symbol]
+        idx = int(np.searchsorted(timestamps, self._current_ts, side="right")) - 1
+        if idx < 0:
+            return 0.0
+        return float(spreads[idx])
+
+    def fill_price(self, price: float, spread: float, is_buying: bool) -> float:
+        """Move a mid price to the side of the book the order has to cross.
+
+        Args:
+            price: The bar close.
+            spread: Proportional spread estimate for that bar.
+            is_buying: True for a buy, which lifts the offer.
+
+        Returns:
+            The price actually paid or received.
+        """
+        half = spread / 2.0
+        return price * (1.0 + half) if is_buying else price * (1.0 - half)
+
     async def get_prices_for_positions(
         self, positions: Dict[str, Position]
     ) -> Dict[str, float]:
@@ -121,6 +192,11 @@ class PaperBroker(BaseBroker):
             pos = self.portfolio.positions[symbol]
 
             is_buying = shares_delta > 0
+            # Crossing the spread happens before anything else: it changes the
+            # price, so it changes what is affordable and what the fee is.
+            mid_price = price
+            spread = await self.get_spread(symbol)
+            price = self.fill_price(price, spread, is_buying)
             fee = (
                 (self.flat_fee + abs(shares_delta * price) * self.percent_fee)
                 if abs(shares_delta) > 1e-6
@@ -146,6 +222,11 @@ class PaperBroker(BaseBroker):
             cost = shares_delta * price
             self.portfolio.cash -= cost + fee
             self.portfolio.fees_paid += fee
+            # What the crossing cost, against filling at the close for free.
+            # Tracked apart from fees_paid: one is charged by the broker and one
+            # by the market, and only the second scales with how illiquid the
+            # names being traded are.
+            self.spread_paid += abs(shares_delta) * abs(price - mid_price)
 
             new_shares = pos.shares + shares_delta
             if new_shares > 1e-9:
@@ -168,3 +249,7 @@ class PaperBroker(BaseBroker):
     def get_fees_paid(self) -> float:
         """Return cumulative fees paid."""
         return self.portfolio.fees_paid
+
+    def get_spread_paid(self) -> float:
+        """Return the cumulative cost of crossing the spread."""
+        return self.spread_paid
