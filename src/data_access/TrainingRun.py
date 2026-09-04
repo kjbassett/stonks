@@ -53,11 +53,14 @@ class TrainingRun(BaseDAO):
         notes: Optional[str] = None,
         started_at: Optional[int] = None,
     ) -> int:
-        """Open a run's row, before any organism has been scored.
+        """Record a run.
 
-        Written up front rather than at the end so that a run killed halfway
-        still leaves a record of what was attempted, with finished_at NULL
-        marking it as unfinished.
+        Written once the tuner has finished, not before it starts: the version
+        string is stamped by ModelTuner when run() begins and there is no way to
+        read it earlier. A run killed partway therefore leaves no row at all --
+        its organisms live only in the folders on disk. finished_at is set
+        separately by finish(), so a row with NULL there means the caller
+        crashed between recording the population and stamping completion.
 
         Args:
             run_name: The organism name every organism in the run shares.
