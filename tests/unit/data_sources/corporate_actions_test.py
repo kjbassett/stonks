@@ -234,9 +234,12 @@ class TestSyncSplitAdjustments(unittest.IsolatedAsyncioTestCase):
             mock_limiter.__aexit__ = AsyncMock(return_value=None)
             mock_performance_dao = MagicMock()
             mock_performance_dao.clear_bars_near = AsyncMock()
+            mock_metrics_dao = MagicMock()
+            mock_metrics_dao.clear_bars_near = AsyncMock()
             mock_dm.get_dao.side_effect = lambda name: {
                 "StockSplit": mock_split_dao,
                 "IndustryPerformance": mock_performance_dao,
+                "CompanyBarMetrics": mock_metrics_dao,
             }.get(name, mock_company_dao)
             self.performance_dao = mock_performance_dao
 
@@ -261,6 +264,8 @@ class TestSyncSplitAdjustments(unittest.IsolatedAsyncioTestCase):
         mock_company_dao.get = AsyncMock(return_value=pd.DataFrame([{"id": 77}]))
         mock_performance_dao = MagicMock()
         mock_performance_dao.clear_bars_near = AsyncMock()
+        mock_metrics_dao = MagicMock()
+        mock_metrics_dao.clear_bars_near = AsyncMock()
 
         with patch(
             "src.data_sources.corporate_actions._get_recent_splits",
@@ -283,6 +288,7 @@ class TestSyncSplitAdjustments(unittest.IsolatedAsyncioTestCase):
             mock_dm.get_dao.side_effect = lambda name: {
                 "StockSplit": mock_split_dao,
                 "IndustryPerformance": mock_performance_dao,
+                "CompanyBarMetrics": mock_metrics_dao,
             }.get(name, mock_company_dao)
 
             from src.data_sources.corporate_actions import sync_split_adjustments
@@ -292,6 +298,9 @@ class TestSyncSplitAdjustments(unittest.IsolatedAsyncioTestCase):
 
         # Assert
         mock_performance_dao.clear_bars_near.assert_awaited_once_with("2026-05-11")
+        # The company's own spread and volatility windows straddle the split
+        # too, and unadjusted prices make every one of them wrong.
+        mock_metrics_dao.clear_bars_near.assert_awaited_once_with("2026-05-11")
 
     async def test_it_does_not_clear_context_for_an_untracked_ticker(self):
         # Arrange - no company row means no prices were ever averaged, so there
@@ -303,6 +312,8 @@ class TestSyncSplitAdjustments(unittest.IsolatedAsyncioTestCase):
         mock_company_dao.get = AsyncMock(return_value=pd.DataFrame([]))
         mock_performance_dao = MagicMock()
         mock_performance_dao.clear_bars_near = AsyncMock()
+        mock_metrics_dao = MagicMock()
+        mock_metrics_dao.clear_bars_near = AsyncMock()
 
         with patch(
             "src.data_sources.corporate_actions._get_recent_splits",
@@ -325,6 +336,7 @@ class TestSyncSplitAdjustments(unittest.IsolatedAsyncioTestCase):
             mock_dm.get_dao.side_effect = lambda name: {
                 "StockSplit": mock_split_dao,
                 "IndustryPerformance": mock_performance_dao,
+                "CompanyBarMetrics": mock_metrics_dao,
             }.get(name, mock_company_dao)
 
             from src.data_sources.corporate_actions import sync_split_adjustments
@@ -389,9 +401,12 @@ class TestSyncSplitAdjustments(unittest.IsolatedAsyncioTestCase):
             mock_limiter.__aexit__ = AsyncMock(return_value=None)
             mock_performance_dao = MagicMock()
             mock_performance_dao.clear_bars_near = AsyncMock()
+            mock_metrics_dao = MagicMock()
+            mock_metrics_dao.clear_bars_near = AsyncMock()
             mock_dm.get_dao.side_effect = lambda name: {
                 "StockSplit": mock_split_dao,
                 "IndustryPerformance": mock_performance_dao,
+                "CompanyBarMetrics": mock_metrics_dao,
             }.get(name, mock_company_dao)
             self.performance_dao = mock_performance_dao
 

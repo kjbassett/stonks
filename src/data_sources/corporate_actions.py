@@ -89,7 +89,8 @@ async def sync_split_adjustments(since_days: int = 0) -> str:
     Fetches splits from Massive, skips any already recorded in StockSplit, deletes
     all TradingData / TradingDataAggregation / TradingDataAttemptedQueries for each
     affected tracked company, clears the IndustryPerformance bars that averaged
-    its stale prices, and records the split so subsequent runs are no-ops.
+    its stale prices and the CompanyBarMetrics rows whose windows span it, and
+    records the split so subsequent runs are no-ops.
 
     Run fill_missing after this to repopulate with corrected adjusted prices, then
     update_hourly_aggregations and update_industry_performance in that order.
@@ -144,6 +145,9 @@ async def sync_split_adjustments(since_days: int = 0) -> str:
         # window rather than the company's whole history: a ratio is
         # scale-invariant, so only lookbacks that straddle the split are wrong.
         await dao_manager.get_dao("IndustryPerformance").clear_bars_near(execution_date)
+        # Same reasoning, same window: this company's own spread and
+        # volatility windows straddle the split too.
+        await dao_manager.get_dao("CompanyBarMetrics").clear_bars_near(execution_date)
         await dao_manager.get_dao("StockSplit").insert(split_row)
         cleared.append(ticker)
         _log.info("Cleared price data for %s (split %s)", ticker, execution_date)
