@@ -5,8 +5,17 @@ import sqlite3
 import pandas as pd
 
 from src.data_access.DataCompiler import (
+    COMPANY_METRICS_ALIAS,
+    MAX_ABS_TARGET,
+    MAX_ABS_TARGET_SIGMAS,
     MIN_CONTEXT_GROUP_SIZE,
+    RISK_ADJUSTED_OFFSETS,
     SESSION_BARS_TABLE,
+    TARGET_RETURN,
+    TARGET_RISK_ADJUSTED,
+    construct_bar_shape_columns,
+    construct_company_metrics_columns,
+    max_abs_target,
     construct_calculated_columns,
     construct_context_residual_columns,
     construct_industry_performance_columns,
@@ -635,6 +644,12 @@ def _build_fixture_db() -> sqlite3.Connection:
         "CREATE TABLE IndustryOffice (id INTEGER, name TEXT);"
         "CREATE TABLE MarketCalendar (date DATE, open_ts INTEGER,"
         " close_ts INTEGER, last_market_hour INTEGER);"
+        # Left empty here: the training query LEFT JOINs it, so an unbackfilled
+        # window must still produce rows.
+        "CREATE TABLE CompanyBarMetrics (company_id INTEGER, date DATE,"
+        " hour INTEGER, spread_pct_est REAL,"
+        " volume_to_hour_of_day_median_ratio REAL, overnight_gap_pct REAL,"
+        " return_std_1bar REAL, return_std_7bar REAL, return_std_21bar REAL);"
         "INSERT INTO Company VALUES (1, 'AAA', 1, 'CS', 'XNAS', 1);"
         "INSERT INTO Exchange VALUES ('XNAS', 'NASDAQ', 1);"
         "INSERT INTO TickerType VALUES ('CS', 'Common Stock', 1);"
@@ -730,3 +745,211 @@ class TestTheClockAgainstRealRows(unittest.TestCase):
         frame = self.compile_frame(include_after_hours=True)
         # Assert
         self.assertTrue((frame["close"] == AFTER_HOURS_CLOSE).any())
+
+
+class TestBarShapeColumns(unittest.TestCase):
+    """Single-bar estimators built from OHLCV the query already reads."""
+
+    def setUp(self):
+        self.columns = construct_bar_shape_columns()
+        self.names = [c.split(" AS ")[-1].strip() for c in self.columns]
+
+    def test_it_emits_every_estimator(self):
+        for name in ("amihud_illiquidity", "signed_volume_pct",
+                     "parkinson_volatility", "garman_klass_volatility"):
+            with self.subTest(column=name):
+                self.assertIn(name, self.names)
+
+    def test_none_of_them_needs_a_window(self):
+        # Arrange - the point of putting these in the SELECT rather than in
+        # CompanyBarMetrics is that they cost only arithmetic.
+        for column in self.columns:
+            with self.subTest(column=column[:40]):
+                self.assertNotIn("OVER", column)
+                self.assertNotIn("LAG", column)
+
+    def test_every_division_is_guarded(self):
+        # Arrange - a flat bar has high == low, and a halted name has no volume.
+        for column in self.columns:
+            with self.subTest(column=column[:40]):
+                if "/" in column:
+                    self.assertIn("NULLIF", column)
+
+    def test_amihud_divides_the_move_by_dollar_volume(self):
+        expression = next(c for c in self.columns if "amihud" in c)
+        # Assert - avg_volume is a per-minute mean, so the hour needs row_count
+        self.assertIn("t.avg_volume * t.row_count", expression)
+
+
+class TestCompanyMetricsColumns(unittest.TestCase):
+
+    def test_it_joins_on_the_whole_primary_key(self):
+        # Arrange - a partial join would fan out across every hour of a day.
+        _columns, joins = construct_company_metrics_columns("hour", 1)
+        for key in ("company_id", "date", "hour"):
+            with self.subTest(key=key):
+                self.assertIn(f"{COMPANY_METRICS_ALIAS}.{key} =", joins[0])
+
+    def test_it_is_a_left_join(self):
+        # Arrange - a bar with no metrics row yet must still be a training
+        # example, not silently dropped.
+        _columns, joins = construct_company_metrics_columns("hour", 1)
+        self.assertTrue(joins[0].strip().startswith("LEFT JOIN"))
+
+    def test_the_volatility_column_matches_the_target_offset(self):
+        # Arrange - the divisor has to describe the same horizon the target
+        # looks ahead over.
+        columns, _joins = construct_company_metrics_columns("hour", 7)
+        self.assertIn(f"{COMPANY_METRICS_ALIAS}.return_std_7bar", columns)
+        self.assertNotIn(f"{COMPANY_METRICS_ALIAS}.return_std_1bar", columns)
+
+    def test_the_spread_estimate_comes_through(self):
+        # Arrange - raw_price_data carries it to the broker, which charges it.
+        columns, _joins = construct_company_metrics_columns("hour", 1)
+        self.assertIn(f"{COMPANY_METRICS_ALIAS}.spread_pct_est", columns)
+
+    def test_minute_aggregation_has_no_metrics_table(self):
+        self.assertEqual(construct_company_metrics_columns("minute", 1), ([], []))
+
+    def test_next_close_asks_for_no_volatility_column(self):
+        # Arrange - there is no bar count to match, so nothing lines up.
+        columns, _joins = construct_company_metrics_columns("hour", "next_close")
+        self.assertFalse(any("return_std" in c for c in columns))
+
+
+class TestRiskAdjustedTarget(unittest.TestCase):
+
+    def test_the_raw_target_divides_by_nothing(self):
+        columns, _joins, _filters = construct_target_column("hour", 1, TARGET_RETURN)
+        self.assertNotIn("return_std", columns[0])
+
+    def test_the_risk_adjusted_target_divides_by_matching_volatility(self):
+        columns, _joins, _filters = construct_target_column(
+            "hour", 7, TARGET_RISK_ADJUSTED)
+        self.assertIn("return_std_7bar", columns[0])
+
+    def test_a_zero_divisor_yields_null(self):
+        # Arrange - the floor in CompanyBarMetrics should prevent it, but a
+        # NULL row from the LEFT JOIN would still divide by nothing.
+        columns, _joins, _filters = construct_target_column(
+            "hour", 1, TARGET_RISK_ADJUSTED)
+        self.assertIn("NULLIF(cbm.return_std_1bar, 0)", columns[0])
+
+    def test_only_one_column_is_ever_named_target(self):
+        # Arrange - emitting both definitions would leave the unselected one in
+        # the feature matrix as a near-perfect proxy for the answer, and
+        # NON_FEATURE_COLS lists only the one name.
+        query = construct_query("hour", target_offset=1, include_after_hours=False,
+                                target_type=TARGET_RISK_ADJUSTED)[0]
+        # Assert
+        self.assertEqual(query.count(" as target"), 1)
+
+    def test_an_unknown_target_type_is_rejected(self):
+        with self.assertRaises(ValueError):
+            construct_target_column("hour", 1, "normalised")
+
+
+class TestTargetMagnitudeCap(unittest.TestCase):
+    """The cap is in the target's own units, and they are not the same units."""
+
+    def test_a_raw_return_is_capped_in_percent(self):
+        self.assertEqual(max_abs_target(TARGET_RETURN), MAX_ABS_TARGET)
+
+    def test_a_risk_adjusted_target_is_capped_in_sigmas(self):
+        # Arrange - reusing the percent cap would truncate at one standard
+        # deviation. Measured on three liquid names over eight days: 102 rows
+        # kept as a raw return against 79 as a risk-adjusted one, with the
+        # distribution flat against the bound.
+        self.assertEqual(max_abs_target(TARGET_RISK_ADJUSTED),
+                         MAX_ABS_TARGET_SIGMAS)
+
+    def test_the_sigma_cap_admits_the_real_tails(self):
+        # Arrange - a 3-sigma hour is ordinary and must survive.
+        self.assertGreater(MAX_ABS_TARGET_SIGMAS, 3.0)
+
+    def test_the_query_uses_the_cap_for_its_own_target_type(self):
+        query = construct_query("hour", target_offset=1, include_after_hours=False,
+                                target_type=TARGET_RISK_ADJUSTED)[0]
+        # Assert
+        self.assertIn(f"ABS(target) <= {MAX_ABS_TARGET_SIGMAS}", query)
+
+
+class TestNewColumnsAgainstRealRows(TestTheClockAgainstRealRows):
+    """The fixture database again, now carrying a metrics table."""
+
+    def setUp(self):
+        super().setUp()
+        # 10% volatility, chosen against the fixture's own moves: its overnight
+        # step is 120 -> 200, and a smaller sigma would make that a 13-sigma
+        # event that the magnitude cap correctly discards.
+        for hour in FIXTURE_SESSION_HOURS:
+            for date in ("2026-01-05", "2026-01-06"):
+                self.con.execute(
+                    "INSERT INTO CompanyBarMetrics VALUES (1,?,?,0.002,1.0,NULL,"
+                    "0.10,0.2,0.4)", (date, hour))
+        self.con.commit()
+
+    def test_the_spread_estimate_reaches_the_frame(self):
+        # Arrange - it has to, or the broker charges nothing.
+        frame = self.compile_frame()
+        self.assertAlmostEqual(frame.iloc[0]["spread_pct_est"], 0.002)
+
+    def test_the_risk_adjusted_target_is_the_return_over_volatility(self):
+        # Arrange - the first bar returns 10% and return_std_1bar is 0.10, so
+        # the risk-adjusted target is exactly one sigma.
+        frame = self.compile_frame(target_type="risk_adjusted")
+        # Assert
+        self.assertAlmostEqual(frame.iloc[0]["target"], 0.10 / 0.10)
+
+    def test_the_two_target_types_keep_the_same_rows(self):
+        # Arrange - the units differ, so the magnitude cap has to differ too or
+        # the risk-adjusted branch trains on a truncated sample.
+        raw = self.compile_frame(target_type="return")
+        adjusted = self.compile_frame(target_type="risk_adjusted")
+        # Assert
+        self.assertEqual(len(raw), len(adjusted))
+
+    def test_a_bar_with_no_metrics_row_is_still_a_training_example(self):
+        # Arrange - the join is LEFT, so an unbackfilled bar keeps its raw
+        # target rather than vanishing.
+        self.con.execute("DELETE FROM CompanyBarMetrics WHERE hour = 15")
+        self.con.commit()
+        # Act
+        frame = self.compile_frame(target_type="return")
+        # Assert
+        self.assertEqual(len(frame), 5)
+
+
+class TestRiskAdjustmentNeedsAStoredHorizon(unittest.TestCase):
+    """A divisor from the wrong horizon is wrong by a silent constant."""
+
+    def test_a_supported_offset_is_accepted(self):
+        for offset in RISK_ADJUSTED_OFFSETS:
+            with self.subTest(offset=offset):
+                columns, _joins, _filters = construct_target_column(
+                    "hour", offset, TARGET_RISK_ADJUSTED)
+                self.assertIn(f"return_std_{offset}bar", columns[0])
+
+    def test_an_unstored_offset_is_refused(self):
+        # Arrange - quietly falling back to a raw return would put some
+        # organisms on a different target scale than others while every log
+        # said they shared one.
+        self.assertNotIn(3, RISK_ADJUSTED_OFFSETS)
+        with self.assertRaises(ValueError):
+            construct_target_column("hour", 3, TARGET_RISK_ADJUSTED)
+
+    def test_a_raw_target_accepts_any_offset(self):
+        # Arrange - only the risk adjustment needs a matching divisor.
+        columns, _joins, _filters = construct_target_column("hour", 3, TARGET_RETURN)
+        self.assertIn("LEAD(t.close, 3)", columns[0])
+
+    def test_an_unstored_offset_asks_for_no_volatility_feature(self):
+        # Arrange - requesting a column the table does not have is a SQL error,
+        # not a missing feature.
+        columns, _joins = construct_company_metrics_columns("hour", 3)
+        self.assertFalse(any("return_std" in c for c in columns))
+
+    def test_the_metrics_table_stores_exactly_these_offsets(self):
+        # Arrange - the two lists are the same object, so they cannot drift.
+        from src.data_access.CompanyBarMetrics import RETURN_STD_OFFSETS
+        self.assertEqual(RETURN_STD_OFFSETS, RISK_ADJUSTED_OFFSETS)

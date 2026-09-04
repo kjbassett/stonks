@@ -1,4 +1,5 @@
 import logging
+import math
 from typing import List, Optional, Tuple
 
 import numpy as np
@@ -34,6 +35,32 @@ SESSION_BARS_CTE = """session_bars AS (
 )"""
 SESSION_BARS_TABLE = "session_bars"
 
+# Alias for the precomputed per-company metrics, referenced both by the feature
+# columns and by the risk-adjusted target's divisor.
+COMPANY_METRICS_ALIAS = "cbm"
+
+# Target definitions. "return" is the raw percentage move. "risk_adjusted"
+# divides it by the standard deviation of that company's own past k-bar returns,
+# so the model predicts a move in multiples of the stock's own volatility rather
+# than in percent -- deliberately not called "normalized" or "scaled", because
+# scale_data separately standardises whatever this produces and the two would
+# read as the same operation.
+TARGET_RETURN = "return"
+TARGET_RISK_ADJUSTED = "risk_adjusted"
+TARGET_TYPES = (TARGET_RETURN, TARGET_RISK_ADJUSTED)
+
+# Target offsets a risk-adjusted target can be built for. CompanyBarMetrics
+# stores one volatility column per entry, and the divisor must describe the same
+# horizon the target looks ahead over. Declared here rather than there because
+# CompanyBarMetrics already imports this module for the session-bar definition,
+# and the reverse would be a cycle.
+RISK_ADJUSTED_OFFSETS = (1, 7, 21)
+
+# Garman-Klass constant: 2*ln(2) - 1.
+GARMAN_KLASS_COEFFICIENT = 2.0 * math.log(2.0) - 1.0
+# Parkinson's estimator divides by 4*ln(2).
+PARKINSON_DENOMINATOR = 4.0 * math.log(2.0)
+
 
 class DataCompiler(BaseDAO):
     def __init__(self, db: AsyncDatabase):
@@ -60,6 +87,7 @@ class DataCompiler(BaseDAO):
         include_after_hours: bool = True,
         include_market_context: bool = True,
         include_industry_context: bool = True,
+        target_type: str = TARGET_RETURN,
     ) -> pd.DataFrame:
         query, params = construct_query(
             aggregation_interval,
@@ -80,6 +108,7 @@ class DataCompiler(BaseDAO):
             include_after_hours=include_after_hours,
             include_market_context=include_market_context,
             include_industry_context=include_industry_context,
+            target_type=target_type,
         )
         if print_query:
             _log.debug("Query: %s", query)
@@ -103,6 +132,30 @@ class DataCompiler(BaseDAO):
 # count is worth logging as a data-quality signal.
 MAX_ABS_TARGET = 1.0
 
+# The same guard for a risk-adjusted target, where the units are the company's
+# own sigmas rather than percent. Reusing 1.0 would cap the target at one
+# standard deviation and throw away roughly a quarter of every window --
+# precisely the largest moves, which are the ones worth predicting. Measured on
+# three liquid names over eight days: 102 rows kept as a raw return, 79 as a
+# risk-adjusted one, with the distribution visibly flat against the bound.
+#
+# 10 sigmas plays the role 100% plays above: far outside anything a model should
+# fit, while still admitting the real tails.
+MAX_ABS_TARGET_SIGMAS = 10.0
+
+
+def max_abs_target(target_type: str) -> float:
+    """Largest target magnitude kept, in whatever units the target is in.
+
+    Args:
+        target_type: TARGET_RETURN or TARGET_RISK_ADJUSTED.
+
+    Returns:
+        The cap for that definition.
+    """
+    return (MAX_ABS_TARGET_SIGMAS if target_type == TARGET_RISK_ADJUSTED
+            else MAX_ABS_TARGET)
+
 
 def construct_query(
     aggregation_interval: str,
@@ -123,6 +176,7 @@ def construct_query(
     include_after_hours: bool = True,
     include_market_context: bool = True,
     include_industry_context: bool = True,
+    target_type: str = TARGET_RETURN,
 ) -> tuple[str, tuple]:
     inner_query, params = construct_inner_query(
         aggregation_interval,
@@ -142,6 +196,7 @@ def construct_query(
         include_after_hours=include_after_hours,
         include_market_context=include_market_context,
         include_industry_context=include_industry_context,
+        target_type=target_type,
     )
     query = construct_full_query(
         inner_query,
@@ -153,6 +208,7 @@ def construct_query(
         num_windows=num_windows,
         include_market_context=include_market_context,
         include_industry_context=include_industry_context,
+        target_type=target_type,
     )
     return query, params
 
@@ -175,6 +231,7 @@ def construct_inner_query(
     include_after_hours: bool = True,
     include_market_context: bool = True,
     include_industry_context: bool = True,
+    target_type: str = TARGET_RETURN,
 ) -> tuple[str, tuple]:
     ctes = []  # common table expressions
     columns = ["c.symbol"]
@@ -231,16 +288,26 @@ def construct_inner_query(
             "i.name AS industry",
             "io.name AS industry_office",
         ]
+        columns += construct_bar_shape_columns()
         filters.append("t.row_count > 5")
     joins += [
         "JOIN Industry i ON c.industry_id = i.id",
         "JOIN IndustryOffice io ON i.office_id = io.id",
     ]
 
+    # Precomputed per-company spread, volatility and volume context. Joined
+    # before the target is built, because the risk-adjusted target divides by a
+    # column this brings in.
+    metrics_columns, metrics_joins = construct_company_metrics_columns(
+        aggregation_interval, target_offset
+    )
+    columns += metrics_columns
+    joins += metrics_joins
+
     # target column
     if include_target:
         target_cols, target_joins, target_filters = construct_target_column(
-            aggregation_interval, target_offset
+            aggregation_interval, target_offset, target_type
         )
         columns += target_cols
         joins += target_joins
@@ -327,7 +394,122 @@ ORDER BY {end_col}
     return query, params
 
 
-def construct_target_column(aggregation_interval, offset):
+def construct_bar_shape_columns() -> list:
+    """Single-bar liquidity and volatility estimators, from OHLCV already stored.
+
+    All scale-free, like the range/body/wick columns beside them, so they encode
+    how a bar behaved rather than how expensive the company is. None needs a
+    window, so they cost nothing but arithmetic on rows the query already reads.
+
+    Returns:
+        SELECT expressions, one per estimator.
+    """
+    # Dollar volume: avg_volume is a per-minute mean, so the hour's total is
+    # that times the number of minute bars behind it.
+    dollar_volume = "(t.close * t.avg_volume * t.row_count)"
+    log_high_low = "LN(NULLIF(CAST(t.high AS REAL) / NULLIF(t.low, 0), 0))"
+    log_close_open = "LN(NULLIF(CAST(t.close AS REAL) / NULLIF(t.open, 0), 0))"
+    return [
+        # Amihud: how much the price moved per dollar traded. High means a small
+        # trade shifts the price, which is what illiquidity is.
+        f"ABS(CAST(t.close - t.open AS REAL) / NULLIF(t.close, 0))"
+        f" / NULLIF({dollar_volume}, 0) AS amihud_illiquidity",
+        # Where the close sat in the bar's range, rescaled to [-1, 1]. A proxy
+        # for whether buyers or sellers were pressing during the hour.
+        "COALESCE(CAST(2 * t.close - t.high - t.low AS REAL)"
+        " / NULLIF(t.high - t.low, 0), 0) AS signed_volume_pct",
+        # Parkinson: volatility from the high-low range, which uses far more of
+        # the bar than a close-to-close estimate does.
+        f"SQRT(({log_high_low} * {log_high_low}) / {PARKINSON_DENOMINATOR})"
+        f" AS parkinson_volatility",
+        # Garman-Klass: adds the open-to-close move, so it separates a bar that
+        # ranged widely and closed flat from one that trended.
+        f"SQRT(ABS(0.5 * {log_high_low} * {log_high_low}"
+        f" - {GARMAN_KLASS_COEFFICIENT} * {log_close_open} * {log_close_open}))"
+        f" AS garman_klass_volatility",
+    ]
+
+
+def construct_company_metrics_columns(aggregation_interval, target_offset):
+    """Join the precomputed per-company spread, volatility and volume context.
+
+    Args:
+        aggregation_interval: Only 'hour' has a metrics table.
+        target_offset: Bars ahead the target looks, which selects the matching
+            volatility column.
+
+    Returns:
+        (columns, joins) for the inner query.
+    """
+    if aggregation_interval != "hour":
+        return [], []
+    alias = COMPANY_METRICS_ALIAS
+    columns = [
+        # Carried through to raw_price_data, where the paper broker charges it
+        # per fill. Also a feature: how costly a name is to trade is information
+        # about the name.
+        f"{alias}.spread_pct_est",
+        f"{alias}.volume_to_hour_of_day_median_ratio",
+        f"{alias}.overnight_gap_pct",
+    ]
+    # The divisor the risk-adjusted target uses, kept as a feature in its own
+    # right. It reads only past bars, so it is not a leak -- and the model
+    # knowing how volatile a name has been is exactly the context that lets it
+    # interpret a move expressed in sigmas.
+    if target_offset in RISK_ADJUSTED_OFFSETS:
+        columns.append(return_std_column(target_offset))
+    joins = [
+        f"LEFT JOIN CompanyBarMetrics {alias}"
+        f" ON {alias}.company_id = t.company_id"
+        f" AND {alias}.date = t.date"
+        f" AND {alias}.hour = t.hour"
+    ]
+    return columns, joins
+
+
+def return_std_column(offset: int) -> str:
+    """Qualified name of the volatility column matching a target offset.
+
+    Args:
+        offset: Bars ahead the target looks.
+
+    Returns:
+        The aliased column reference.
+    """
+    return f"{COMPANY_METRICS_ALIAS}.return_std_{offset}bar"
+
+
+def construct_target_column(aggregation_interval, offset, target_type=TARGET_RETURN):
+    """Build the target expression for one aggregation interval and horizon.
+
+    Args:
+        aggregation_interval: Only 'hour' is supported.
+        offset: Bars ahead to look, or "next_close".
+        target_type: TARGET_RETURN for a raw percentage move, or
+            TARGET_RISK_ADJUSTED to divide it by the company's own trailing
+            volatility over the same horizon.
+
+    Returns:
+        (columns, joins, filters) for the inner query. Exactly one column is
+        ever named ``target`` -- emitting both definitions would leave the
+        unselected one in the feature matrix as a near-perfect proxy for the
+        answer, and NON_FEATURE_COLS would not catch it.
+
+    Raises:
+        ValueError: On an unsupported offset or target_type.
+        NotImplementedError: For minute aggregations.
+    """
+    if target_type not in TARGET_TYPES:
+        raise ValueError(f"target_type must be one of {TARGET_TYPES}")
+    if target_type == TARGET_RISK_ADJUSTED and offset not in RISK_ADJUSTED_OFFSETS:
+        # Refused rather than quietly falling back to a raw return: the two
+        # differ by a factor of the company's own volatility, so a silent
+        # fallback would put some organisms on a different target scale than
+        # others while every log said they shared one.
+        raise ValueError(
+            f"No stored volatility for offset {offset}; a risk-adjusted target "
+            f"needs one of {RISK_ADJUSTED_OFFSETS}"
+        )
     if aggregation_interval == "minute":
         raise NotImplementedError(
             "construct_target_column not implemented for minute aggregations"
@@ -372,10 +554,16 @@ LEFT JOIN TradingDataAggregation tt
                 f"LEAD(t.close, {offset}) OVER "
                 f"(PARTITION BY t.company_id ORDER BY t.end)"
             )
-            columns = [
-                f"CAST({future_close} - t.close AS REAL) "
-                f"/ NULLIF(t.close, 0) as target"
-            ]
+            move = (f"CAST({future_close} - t.close AS REAL)"
+                    f" / NULLIF(t.close, 0)")
+            if target_type == TARGET_RISK_ADJUSTED:
+                # In multiples of this company's own recent volatility rather
+                # than in percent. The divisor is measured over the same number
+                # of bars the target looks ahead, so numerator and denominator
+                # describe the same horizon; a mismatched one is wrong by a
+                # silent constant per offset rather than by an error.
+                move = f"({move}) / NULLIF({return_std_column(offset)}, 0)"
+            columns = [f"{move} as target"]
             joins = []
             filters = []
         else:
@@ -830,6 +1018,7 @@ def construct_full_query(
     include_industry_context=False,
     include_market_residuals=False,
     include_industry_residuals=False,
+    target_type=TARGET_RETURN,
 ):
     # is_after_hours filters on a column the inner query computes, so it stays
     # an outer condition rather than moving into construct_inner_query's own
@@ -849,7 +1038,7 @@ def construct_full_query(
         # remove rows the neighbouring rows' LAG features still need. It also
         # drops the tail of each company's series, where LEAD has no row to
         # reach and returns NULL.
-        conditions.append(f"ABS(target) <= {MAX_ABS_TARGET}")
+        conditions.append(f"ABS(target) <= {max_abs_target(target_type)}")
 
     # own / market and own / industry: the part of a move that was not the
     # market or the industry doing it. Computed here rather than in the inner

@@ -8,6 +8,10 @@ from ezmt.hyperparameters import (
     DiscreteOrdinal,
 )
 from ezmt.model_tuner import ModelTuner
+from src.data_access.DataCompiler import (
+    RISK_ADJUSTED_OFFSETS,
+    TARGET_TYPES,
+)
 from ezmt.organism import dna2str
 from typing import Union
 
@@ -438,11 +442,18 @@ def create_model_space(max_timestamp, min_timestamp):
         # is concentrated at the short end: Newey-West t of -5.29 at lag 2
         # against -1.80 at lag 12 and -0.80 at lag 24. The deep lookbacks were
         # contributing mostly noise, and each one costs four columns.
+        # Reopened, but narrowly. Every gene consumed by load_data multiplies
+        # the number of distinct data pipelines the run must build, each with
+        # its own ~250s query and its own spill to disk. The original
+        # range(24, 73) x [5, 10, 15] x three offsets x two target types is 882
+        # pipelines, at which point almost every organism has its own and ezmt's
+        # prefix cache -- which only pays when organisms share a prefix -- does
+        # nothing. These four lists give 2 x 2 x 3 x 2 = 24.
         "max_window": DiscreteOrdinal(
-            [3]  # range(24, 73)
+            [3, 12]  # range(24, 73)
         ),  # maximum row behind current row to see trends
         "num_windows": DiscreteOrdinal(
-            [3]  # [5, 10, 15]
+            [3, 6]  # [5, 10, 15]
         ),  # number of points in time behind current row to compare for trends
         "num_news": DiscreteOrdinal(
             [1]
@@ -463,18 +474,24 @@ def create_model_space(max_timestamp, min_timestamp):
         # (Spearman +0.019, t=2.13; noise by bar 3) — so the horizon it is trained
         # on may simply be the wrong one. Forking here means three data pipelines
         # and three trained models, which will not fit in memory at once.
-        # Pinned to 1 to test the three-bar lookback on its own terms. The
-        # signal that motivated max_window=3 was measured against a 24-hour
-        # target, and both runs so far picked 24 -- but target_offset is
-        # wall-clock hours, not bars, so 24 spans an overnight gap and reaches
-        # into Monday from a Friday. 1 is genuinely the next hourly bar, which
-        # is the horizon a three-bar lookback is actually about.
+        # Now counted in session bars rather than wall-clock hours, so these
+        # mean: the next bar you could actually trade, about this time tomorrow,
+        # and three trading days out. The old 24 was 24 wall-clock hours, which
+        # spanned an overnight gap and reached into Monday from a Friday.
         #
-        # Pinning it also collapses the data pipeline from three branches to
-        # one, so this run costs one pipeline and eight trainings.
+        # These must stay a subset of RISK_ADJUSTED_OFFSETS: a risk-adjusted
+        # target divides by the volatility of returns over the same number of
+        # bars, and CompanyBarMetrics stores one column per supported offset.
         "target_offset": DiscreteOrdinal(
-            [1]  # [1, 3, 24]. "next_close" is an option
+            list(RISK_ADJUSTED_OFFSETS)  # (1, 7, 21)
         ),
+        # The experiment this run exists for. "return" is the raw percentage
+        # move; "risk_adjusted" divides it by the company's own trailing
+        # volatility over the same horizon, so the model predicts a move in
+        # sigmas. Searched rather than pinned so the comparison happens on
+        # identical folds within one run -- at the cost of doubling the number
+        # of data pipelines, which is the largest single cost in this search.
+        "target_type": DiscreteNonOrdinal(list(TARGET_TYPES)),
         "include_close_ratio": DiscreteOrdinal(
             [True]  # [True, False]
         ),  # include ratio of current close to past close
@@ -583,7 +600,15 @@ def create_model_space(max_timestamp, min_timestamp):
         ),
         "drop_fraction": ContinuousRange(0.0, 0.75),  # for drop_worst
         "keep_fraction": ContinuousRange(0.05, 1.0),  # for top_fraction
-        "min_prediction": ContinuousRange(0.0, 0.02),  # for absolute_threshold
+        # In the target's own units, so its meaning moves with target_type: a
+        # percentage move under "return", a multiple of the company's own
+        # volatility under "risk_adjusted". 0.02 was a 2% bar; as sigmas it is
+        # a threshold of essentially zero, so the range has to cover both and
+        # the useful part differs by branch.
+        "min_prediction": ContinuousRange(0.0, 0.5),  # for absolute_threshold
+        # Unchanged, because the information ratio is scale-free: it divides the
+        # prediction by its own predicted standard deviation, and both are in
+        # whatever units the target is, so they cancel.
         "min_ratio": ContinuousRange(0.0, 0.05),  # for information_ratio
         "weighting_rule": DiscreteNonOrdinal(
             ["equal", "proportional", "inverse_variance"]
@@ -618,6 +643,7 @@ def create_model_space(max_timestamp, min_timestamp):
                     "num_news": "num_news",
                     "news_history_threshold": "news_history_threshold",
                     "target_offset": "target_offset",
+                    "target_type": "target_type",
                     "include_close_ratio": "include_close_ratio",
                     "include_cv_close_ratio": "include_cv_close_ratio",
                     "include_avg_volume_ratio": "include_avg_volume_ratio",

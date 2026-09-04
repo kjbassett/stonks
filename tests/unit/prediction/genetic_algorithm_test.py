@@ -81,6 +81,51 @@ TRADING_GENE_NAME = "trading_policy"
 # Runs the naive baseline every strategy is compared against.
 BENCHMARK_GENE_NAME = "naive_benchmark"
 
+# Distinct data pipelines the search may cost. Each is a full DataCompiler
+# query -- measured at ~250s on a 180-day window -- plus its own preprocessing
+# and its own spill to disk, so this is the binding constraint on how wide the
+# early genes can be opened.
+MAX_DATA_PIPELINES = 32
+
+
+def _data_pipeline_combinations(model_space, hyperparam_space) -> int:
+    """How many distinct data pipelines the open early genes can produce.
+
+    Every hyperparameter consumed before the model gene is part of the DNA
+    prefix, so each combination of them is a separate rebuild.
+
+    Args:
+        model_space: The gene list.
+        hyperparam_space: The hyperparameter definitions.
+
+    Returns:
+        The product of the option counts of every gene consumed before the model.
+    """
+    model_index = _gene_index(model_space, MODEL_GENE_NAME)
+    total = 1
+    for name, index in _first_use_of_each(model_space, set(hyperparam_space)).items():
+        if index >= model_index:
+            continue
+        options = getattr(hyperparam_space[name], "options", None)
+        total *= len(options) if options else 1
+    return total
+
+
+def _first_use_of_each(model_space, names) -> dict:
+    """Gene index where each named hyperparameter is first consumed."""
+    first_use = {}
+    for index, gene in enumerate(model_space):
+        for branch in (gene.get("train"), gene.get("inference")):
+            if not branch:
+                continue
+            used = list(branch.get("args") or []) + list(
+                (branch.get("kwargs") or {}).values())
+            for value in used:
+                if isinstance(value, str) and value in names:
+                    first_use.setdefault(value, index)
+    return first_use
+
+
 def _target_offsets() -> int:
     """How many values target_offset can take, read from the configuration.
 
@@ -244,26 +289,28 @@ class TestPopulationBranching(unittest.TestCase):
             for i in range(len(tuner.model_space))
         ]
 
-    def test_the_data_pipeline_runs_once_per_target_offset_and_no_more(self):
+    def test_the_data_pipeline_never_branches_more_than_the_genes_allow(self):
         # Arrange - every gene from load_data through create_datasets is
-        # expensive and is shared by everything with the same target_offset. The
-        # network genes downstream are deliberately open, but if any *data*
-        # hyperparameter came unpinned these counts would climb and the pipeline
-        # would be rebuilt for it. That is the difference between one data load
-        # and pop_size of them.
-        model_space, _, _ = create_model_space(0, 0)
+        # expensive, and each distinct combination of the hyperparameters they
+        # consume is a full rebuild: its own ~250s query, its own preprocessing,
+        # its own spill to disk. Four of them are deliberately open now, so what
+        # is guarded is no longer "one branch" but "no more branches than those
+        # four can produce". A fifth opening quietly would multiply the run.
+        model_space, hyperparam_space, _ = create_model_space(0, 0)
         model_index = _gene_index(model_space, MODEL_GENE_NAME)
+        ceiling = _data_pipeline_combinations(model_space, hyperparam_space)
 
         # Act
         counts = self._branch_counts()
 
         # Assert
-        self.assertEqual(
-            counts[:model_index], [_target_offsets()] * model_index,
-            "Every gene before the model should have exactly one branch per "
-            "target_offset. More means a data hyperparameter is unpinned and "
-            "the pipeline is being rebuilt for it.",
-        )
+        for index, count in enumerate(counts[:model_index]):
+            with self.subTest(gene=model_space[index]["name"]):
+                self.assertLessEqual(
+                    count, ceiling,
+                    "More branches than the open data genes can produce, so "
+                    "something is forking the pipeline unintentionally.",
+                )
 
     def test_every_organism_gets_its_own_backtest(self):
         # Arrange - if the trading gene collapsed to fewer branches than the
@@ -352,12 +399,12 @@ class TestSearchSpace(unittest.TestCase):
         # Assert
         self.assertEqual(too_early, {})
 
-    def test_every_data_pipeline_gene_is_pinned(self):
-        # Arrange - target_offset is the one early gene deliberately left open.
-        # Any other unpinned gene consumed before the model forks the data
-        # pipeline, and each extra branch is a full rebuild of the most
-        # expensive part of the run. The network genes downstream are open on
-        # purpose and are checked by TestPopulationBranching instead.
+    def test_every_data_pipeline_gene_is_discrete(self):
+        # Arrange - ezmt keys its result cache on dna2str(), which stringifies
+        # a raw float, and ContinuousRange.sample() returns an unrounded
+        # uniform. A continuous gene consumed before the model therefore gives
+        # every organism a distinct cache key and defeats the cache entirely,
+        # so each one re-runs the whole data pipeline and holds its own copy.
         model_space, hyperparam_space, _ = create_model_space(0, 0)
         model_index = _gene_index(model_space, MODEL_GENE_NAME)
         early = self._first_use_by_hyperparameter(
@@ -366,18 +413,29 @@ class TestSearchSpace(unittest.TestCase):
 
         # Act / Assert
         for name, index in sorted(early.items()):
-            if index >= model_index or name == "target_offset":
+            if index >= model_index:
                 continue
             with self.subTest(gene=name):
-                options = getattr(hyperparam_space[name], "options", None)
                 self.assertIsNotNone(
-                    options, f"{name} is consumed at gene {index}, before the "
-                    "model, so it must be discrete")
-                self.assertEqual(
-                    len(options), 1,
-                    f"{name} is consumed at gene {index}, before the model. "
-                    "Opening it forks the data pipeline.",
+                    getattr(hyperparam_space[name], "options", None),
+                    f"{name} is consumed at gene {index}, before the model, "
+                    "so it must be discrete",
                 )
+
+    def test_the_data_pipelines_stay_affordable(self):
+        # Arrange - these multiply. The original commented-out ranges give
+        # 49 x 3 x 3 x 2 = 882 pipelines, at which point almost every organism
+        # has its own and ezmt's prefix cache -- which only pays when organisms
+        # share a prefix -- does nothing.
+        model_space, hyperparam_space, _ = create_model_space(0, 0)
+        # Act
+        combinations = _data_pipeline_combinations(model_space, hyperparam_space)
+        # Assert
+        self.assertLessEqual(
+            combinations, MAX_DATA_PIPELINES,
+            f"{combinations} distinct data pipelines; each is a full query and "
+            "preprocessing pass.",
+        )
 
     def test_no_hyperparameter_is_shadowed_by_a_state_key(self):
         # Arrange - ezmt resolves a gene's argument from state first and only

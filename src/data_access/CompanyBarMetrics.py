@@ -35,15 +35,19 @@ import pandas as pd
 
 from src.data_access.base_dao import BaseDAO
 from src.data_access.db.async_database import AsyncDatabase
-from src.data_access.DataCompiler import SESSION_BARS_CTE, SESSION_BARS_TABLE
+from src.data_access.DataCompiler import (
+    RISK_ADJUSTED_OFFSETS,
+    SESSION_BARS_CTE,
+    SESSION_BARS_TABLE,
+)
 
 _log = logging.getLogger("data_access.company_bar_metrics")
 
-# Bar offsets volatility is stored for. These must match the values
-# target_offset can take: the risk adjustment divides a k-bar-ahead target by
-# the standard deviation of k-bar returns, and a mismatched denominator is wrong
-# by a silent constant factor rather than by an error.
-RETURN_STD_OFFSETS = (1, 7, 21)
+# Bar offsets volatility is stored for. Imported rather than declared, so the
+# columns written here and the divisors the training query asks for cannot drift
+# apart: a mismatched denominator is wrong by a silent constant factor rather
+# than by an error.
+RETURN_STD_OFFSETS = RISK_ADJUSTED_OFFSETS
 
 # Observations in the trailing volatility window, and the fewest that will
 # produce a value. 50 session bars is about seven trading days.

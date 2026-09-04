@@ -35,6 +35,7 @@ async def load_data(
     include_after_hours: bool = False,
     include_market_context: bool = True,
     include_industry_context: bool = True,
+    target_type: str = "return",
 ) -> tuple:
     """Load structured trading data and pre-computed news embeddings.
 
@@ -60,6 +61,11 @@ async def load_data(
         include_after_hours: Whether to include after-hours rows. Defaults to
             False here (unlike DataCompiler.get_data's neutral True default)
             since we currently don't want to train/predict on after-hours data.
+            It now selects the whole bar sequence the lag features and the
+            target step over, not just which rows are emitted.
+        target_type: 'return' for a raw percentage move, or 'risk_adjusted' to
+            divide it by the company's own trailing volatility over the same
+            horizon, so the model predicts a move in sigmas rather than percent.
 
     Returns:
         Tuple of (structured_data, embedding_lookup, raw_price_data).
@@ -90,6 +96,7 @@ async def load_data(
         include_after_hours=include_after_hours,
         include_market_context=include_market_context,
         include_industry_context=include_industry_context,
+        target_type=target_type,
     )
     if num_news > 0:
         news_id_cols = [c for c in structured_data.columns if _NEWS_ID_PAT.match(c)]
