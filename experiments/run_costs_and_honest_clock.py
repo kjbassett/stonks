@@ -69,8 +69,12 @@ RUN_NAME = "costs_and_honest_clock_180d"
 _log = logging.getLogger("run_costs_and_honest_clock")
 
 
-# Fraction of the training window each precomputed table must cover. Not 1.0:
-# the newest bars are always a little ahead of the last aggregation run.
+# Fraction of the window's *available* trading days each precomputed table must
+# cover. Measured against the days TradingDataAggregation actually holds rather
+# than against a calendar estimate: market data typically lags the clock by a
+# week or more, so a calendar denominator marks a complete backfill as
+# incomplete. Not 1.0 because the newest bars are always slightly ahead of the
+# last aggregation run.
 MIN_CONTEXT_COVERAGE = 0.95
 
 
@@ -93,22 +97,38 @@ async def require_context(window_days: int) -> None:
             the window.
     """
     start = f"-{window_days} days"
+    available = await _distinct_dates("TradingDataAggregation", start)
+    if not available:
+        raise RuntimeError(f"No trading data at all in the last {window_days} days")
+    _log.info("%d trading days of market data in the window", available)
+
     for table in ("IndustryPerformance", "CompanyBarMetrics"):
-        rows = await dao_manager.db.execute_query(
-            f"SELECT COUNT(DISTINCT date) FROM {table}"
-            f" WHERE date >= DATE('now', ?)", (start,), query_type="SELECT")
-        covered = rows[0][0] if rows else 0
-        # Roughly five trading days a week over the window.
-        expected = window_days * 5 / 7
-        coverage = covered / expected if expected else 0.0
+        covered = await _distinct_dates(table, start)
+        coverage = covered / available
         if coverage < MIN_CONTEXT_COVERAGE:
             raise RuntimeError(
-                f"{table} covers {covered} of ~{expected:.0f} trading days in "
-                f"the last {window_days} ({coverage:.0%}). Run its update "
-                f"plugin over the window before training."
+                f"{table} covers {covered} of the {available} trading days that "
+                f"have market data in the last {window_days} ({coverage:.0%}). "
+                f"Run its update plugin over the window before training."
             )
-        _log.info("%s covers %d trading days (%.0f%%)", table, covered,
-                  coverage * 100)
+        _log.info("%s covers %d of %d trading days (%.0f%%)", table, covered,
+                  available, coverage * 100)
+
+
+async def _distinct_dates(table: str, start: str) -> int:
+    """Count distinct dates a table holds since a SQLite date modifier.
+
+    Args:
+        table: Table name; must have a ``date`` column.
+        start: A DATE() modifier such as "-180 days".
+
+    Returns:
+        The number of distinct dates.
+    """
+    rows = await dao_manager.db.execute_query(
+        f"SELECT COUNT(DISTINCT date) FROM {table} WHERE date >= DATE('now', ?)",
+        (start,), query_type="SELECT")
+    return rows[0][0] if rows else 0
 
 
 async def main() -> None:
