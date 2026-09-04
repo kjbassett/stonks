@@ -18,6 +18,22 @@ _log = logging.getLogger("data_access.data_compiler")
 # value that is definitionally arbitrary.
 FLAT_BAR_CLOSE_LOCATION = 0.5
 
+# The row sequence every window function runs over when after-hours bars are
+# excluded. Bars exist for UTC hours 8-23 while the regular session is 14-20, so
+# more than half of them are outside it. Filtering here rather than in the outer
+# query means LAG and LEAD step from one tradeable bar to the next: "k bars back"
+# and "k bars forward" count the same thing, and neither can land on a thin
+# after-hours print the strategy could never trade at.
+SESSION_BARS_CTE = """session_bars AS (
+    SELECT tda.*
+    FROM TradingDataAggregation tda
+    JOIN MarketCalendar mc ON mc.date = tda.date
+    WHERE tda.interval = 'hour'
+      AND tda.end > mc.open_ts
+      AND tda.end <= mc.close_ts
+)"""
+SESSION_BARS_TABLE = "session_bars"
+
 
 class DataCompiler(BaseDAO):
     def __init__(self, db: AsyncDatabase):
@@ -123,6 +139,7 @@ def construct_query(
         include_avg_volume_ratio,
         include_cv_volume_ratio,
         symbols=symbols,
+        include_after_hours=include_after_hours,
         include_market_context=include_market_context,
         include_industry_context=include_industry_context,
     )
@@ -155,6 +172,7 @@ def construct_inner_query(
     include_avg_volume_ratio: bool = True,
     include_cv_volume_ratio: bool = True,
     symbols: Optional[List[str]] = None,
+    include_after_hours: bool = True,
     include_market_context: bool = True,
     include_industry_context: bool = True,
 ) -> tuple[str, tuple]:
@@ -178,7 +196,14 @@ def construct_inner_query(
             "io.name AS industry_office",
         ]
     else:
-        table = "TradingDataAggregation"
+        # Every window function below partitions over this table, so restricting
+        # it to session bars is what puts the target and the lag features on one
+        # clock.
+        if include_after_hours:
+            table = "TradingDataAggregation"
+        else:
+            table = SESSION_BARS_TABLE
+            ctes.append(SESSION_BARS_CTE)
         start_col = "t.start"
         end_col = "t.end"
         columns += [
@@ -335,18 +360,23 @@ LEFT JOIN TradingDataAggregation tt
             ]
             filters = ["tt.interval = 'hour'"]
         elif isinstance(offset, int):
+            # Bars ahead, not wall-clock hours. The range join this replaces
+            # matched on t2.end within +/-10% of offset hours, which could not
+            # span the overnight gap: at offset 1 the last bar of a day matched
+            # either nothing or a thin after-hours print. Counting rows over the
+            # session sequence makes offset 1 mean "the next bar you could
+            # actually trade", crossing to the next morning at the day boundary,
+            # and 7 mean "about this time tomorrow" without reaching into Monday
+            # from a Friday the way 24 wall-clock hours did.
+            future_close = (
+                f"LEAD(t.close, {offset}) OVER "
+                f"(PARTITION BY t.company_id ORDER BY t.end)"
+            )
             columns = [
-                "(t2.close - t.close) / t.close as target",
-                "ROW_NUMBER() OVER (PARTITION BY t.company_id, t.end ORDER BY ABS(t2.end - t.end)) as rn_target",
+                f"CAST({future_close} - t.close AS REAL) "
+                f"/ NULLIF(t.close, 0) as target"
             ]
-            joins = [
-                f"""
-LEFT JOIN TradingDataAggregation t2
-    ON t2.company_id = t.company_id
-    AND t.interval = t2.interval
-    AND t2.end >= t.end + 3600 * {offset * 0.9}
-    AND t2.end <= t.end + 3600 * {offset * 1.1}"""
-            ]
+            joins = []
             filters = []
         else:
             raise ValueError('target offset must be int or "next_close"')
@@ -801,25 +831,24 @@ def construct_full_query(
     include_market_residuals=False,
     include_industry_residuals=False,
 ):
-    # Both conditions filter on columns the inner query already computes
-    # (rn_target from construct_target_column's row-numbering, is_after_hours
-    # from construct_market_timing_columns) — they must stay outer-query
-    # conditions, never pushed into construct_inner_query's own filters, since
-    # the inner query's window functions (LAG-based lag features, the target's
-    # forward join) need the complete, unfiltered per-company row sequence to
-    # produce correct values. Excluding after-hours rows only means they don't
-    # become training examples themselves — an in-hours row whose target or lag
-    # legitimately depends on an after-hours timestamp still needs that row
-    # present while the inner query runs.
+    # is_after_hours filters on a column the inner query computes, so it stays
+    # an outer condition rather than moving into construct_inner_query's own
+    # filters: the inner query's window functions need their whole row sequence
+    # intact, and a WHERE there would truncate it.
+    #
+    # It is now belt and braces. When include_after_hours is False the inner
+    # query already draws from SESSION_BARS_CTE, so every row satisfies this
+    # anyway. Keeping it costs nothing and states the intent at the point the
+    # rows are selected.
     conditions = []
-    if isinstance(target_offset, int) and include_target:
-        conditions.append("rn_target = 1")
     if not include_after_hours:
         conditions.append("is_after_hours = 0")
     if include_target:
-        # Belongs here for the same reason the two above do: target is computed
-        # by the inner query, and pushing a filter on it inward would remove
-        # rows the neighbouring rows' LAG features still need to be correct.
+        # Belongs here for the same reason: target is computed by the inner
+        # query's window function, and pushing a filter on it inward would
+        # remove rows the neighbouring rows' LAG features still need. It also
+        # drops the tail of each company's series, where LEAD has no row to
+        # reach and returns NULL.
         conditions.append(f"ABS(target) <= {MAX_ABS_TARGET}")
 
     # own / market and own / industry: the part of a move that was not the

@@ -1,14 +1,30 @@
 import unittest
 
+import sqlite3
+
+import pandas as pd
+
 from src.data_access.DataCompiler import (
     MIN_CONTEXT_GROUP_SIZE,
+    SESSION_BARS_TABLE,
     construct_calculated_columns,
     construct_context_residual_columns,
     construct_industry_performance_columns,
     construct_news_columns,
     construct_query,
+    construct_target_column,
     context_windows,
 )
+
+HOUR = 3600
+# Sessions run 14:00-16:00 in this fixture: a bar counts when its end falls in
+# (open_ts, close_ts], so hours 14, 15 and 16 are in and 12, 13, 17, 18 are out.
+FIXTURE_OPEN_HOUR = 13
+FIXTURE_CLOSE_HOUR = 16
+FIXTURE_SESSION_HOURS = (14, 15, 16)
+FIXTURE_OUTSIDE_HOURS = (12, 13, 17, 18)
+# Deliberately absurd, so a leak into a target or a lag ratio is unmistakable.
+AFTER_HOURS_CLOSE = 999.0
 
 
 class TestConstructCalculatedColumns(unittest.TestCase):
@@ -506,3 +522,211 @@ class TestFlagsReachEveryLayer(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestSessionBarsClock(unittest.TestCase):
+    """Every window function runs over regular-session bars, or none do.
+
+    Bars exist for UTC hours 8-23 while the session is 14-20, so more than half
+    are outside it. If the sequence the window functions walk is not restricted,
+    "one bar ahead" can mean a thin after-hours print nobody could trade.
+    """
+
+    def _query(self, **kwargs):
+        options = {"target_offset": 1, "include_after_hours": False}
+        options.update(kwargs)
+        return construct_query("hour", **options)[0]
+
+    def test_the_sequence_is_restricted_to_session_bars(self):
+        # Arrange / Act
+        query = self._query()
+        # Assert
+        self.assertIn("session_bars AS", query)
+        self.assertIn(f"FROM {SESSION_BARS_TABLE} t", query)
+
+    def test_the_restriction_comes_from_the_market_calendar(self):
+        # Arrange - not a hardcoded UTC offset, which breaks on DST and half days.
+        query = self._query()
+        # Assert
+        self.assertIn("JOIN MarketCalendar mc", query)
+        self.assertIn("tda.end > mc.open_ts", query)
+        self.assertIn("tda.end <= mc.close_ts", query)
+
+    def test_asking_for_after_hours_leaves_the_sequence_whole(self):
+        # Arrange - the flag now chooses the clock, not just which rows are
+        # emitted, so turning it on must restore the unfiltered table.
+        query = self._query(include_after_hours=True)
+        # Assert
+        self.assertNotIn("session_bars AS", query)
+        self.assertIn("FROM TradingDataAggregation t", query)
+
+    def test_lag_features_walk_the_same_sequence_as_the_target(self):
+        # Arrange - "k back" and "k forward" have to count the same thing.
+        query = self._query(max_window=2, num_windows=2)
+        # Assert
+        self.assertIn("LAG(t.close, 1) OVER (PARTITION BY t.company_id", query)
+        self.assertIn("LEAD(t.close, 1) OVER (PARTITION BY t.company_id", query)
+        self.assertIn(f"FROM {SESSION_BARS_TABLE} t", query)
+
+
+class TestTargetColumn(unittest.TestCase):
+
+    def test_an_integer_offset_counts_bars_ahead(self):
+        # Arrange / Act
+        columns, _joins, _filters = construct_target_column("hour", 3)
+        # Assert
+        self.assertIn("LEAD(t.close, 3)", columns[0])
+        self.assertTrue(columns[0].rstrip().endswith("as target"))
+
+    def test_it_needs_no_join_and_no_filter(self):
+        # Arrange - the range self-join it replaced needed both, plus a
+        # ROW_NUMBER tiebreak in the outer query to pick the nearest match.
+        _columns, joins, filters = construct_target_column("hour", 1)
+        # Assert
+        self.assertEqual(joins, [])
+        self.assertEqual(filters, [])
+
+    def test_the_row_number_tiebreak_is_gone(self):
+        # Arrange - a leftover rn_target = 1 condition would drop every row,
+        # since nothing computes that column any more.
+        query = construct_query("hour", target_offset=1, include_after_hours=False)[0]
+        # Assert
+        self.assertNotIn("rn_target", query)
+
+    def test_a_zero_denominator_yields_null_not_an_error(self):
+        columns, _joins, _filters = construct_target_column("hour", 1)
+        self.assertIn("NULLIF(t.close, 0)", columns[0])
+
+    def test_next_close_still_joins_the_calendar(self):
+        # Arrange - the other offset form is untouched by the bar counting.
+        _columns, joins, _filters = construct_target_column("hour", "next_close")
+        # Assert
+        self.assertIn("last_market_hour", joins[0])
+
+    def test_an_unsupported_offset_is_rejected(self):
+        with self.assertRaises(ValueError):
+            construct_target_column("hour", 1.5)
+
+    def test_minute_aggregation_is_rejected(self):
+        with self.assertRaises(NotImplementedError):
+            construct_target_column("minute", 1)
+
+
+def _build_fixture_db() -> sqlite3.Connection:
+    """Two trading days of bars, most of them outside the session.
+
+    Session closes rise 100/110/120 then 200/210/220, so every expected target
+    and lag ratio is a round number. Bars outside the session all close at
+    AFTER_HOURS_CLOSE, so a leak into a target or a lag fails an assertion by a
+    mile rather than by a rounding error.
+    """
+    con = sqlite3.connect(":memory:")
+    con.executescript(
+        "CREATE TABLE TradingDataAggregation ("
+        " company_id INTEGER, interval TEXT, date DATE, hour INTEGER,"
+        " start INTEGER, end INTEGER, open REAL, high REAL, low REAL,"
+        " close REAL, avg_close REAL, cv_close REAL, price_change REAL,"
+        " avg_volume REAL, cv_volume REAL, row_count INTEGER);"
+        "CREATE TABLE Company (id INTEGER, symbol TEXT, industry_id INTEGER,"
+        " ticker_type_id TEXT, primary_exchange TEXT, enabled BIT);"
+        "CREATE TABLE Exchange (market_id TEXT, market_name TEXT, active BIT);"
+        "CREATE TABLE TickerType (id TEXT, name TEXT, enabled BIT);"
+        "CREATE TABLE Industry (id INTEGER, name TEXT, office_id INTEGER);"
+        "CREATE TABLE IndustryOffice (id INTEGER, name TEXT);"
+        "CREATE TABLE MarketCalendar (date DATE, open_ts INTEGER,"
+        " close_ts INTEGER, last_market_hour INTEGER);"
+        "INSERT INTO Company VALUES (1, 'AAA', 1, 'CS', 'XNAS', 1);"
+        "INSERT INTO Exchange VALUES ('XNAS', 'NASDAQ', 1);"
+        "INSERT INTO TickerType VALUES ('CS', 'Common Stock', 1);"
+        "INSERT INTO Industry VALUES (1, 'Widgets', 1);"
+        "INSERT INTO IndustryOffice VALUES (1, 'Manufacturing');"
+    )
+
+    days = {"2026-01-05": 1767571200, "2026-01-06": 1767657600}
+    session_closes = {"2026-01-05": [100.0, 110.0, 120.0],
+                      "2026-01-06": [200.0, 210.0, 220.0]}
+    for date, base in days.items():
+        con.execute(
+            "INSERT INTO MarketCalendar VALUES (?, ?, ?, ?)",
+            (date, base + FIXTURE_OPEN_HOUR * HOUR,
+             base + FIXTURE_CLOSE_HOUR * HOUR, FIXTURE_CLOSE_HOUR),
+        )
+        for hour in FIXTURE_OUTSIDE_HOURS + FIXTURE_SESSION_HOURS:
+            if hour in FIXTURE_SESSION_HOURS:
+                close = session_closes[date][FIXTURE_SESSION_HOURS.index(hour)]
+            else:
+                close = AFTER_HOURS_CLOSE
+            end = base + hour * HOUR
+            con.execute(
+                "INSERT INTO TradingDataAggregation VALUES"
+                " (1,'hour',?,?,?,?,?,?,?,?,?,0.01,0.0,1000,0.1,60)",
+                (date, hour, end - HOUR, end, close, close, close, close, close),
+            )
+    con.commit()
+    return con
+
+
+class TestTheClockAgainstRealRows(unittest.TestCase):
+    """Executed, not pattern-matched.
+
+    The string tests above prove the SQL says the right thing. Only running it
+    proves a target actually steps from one tradeable bar to the next.
+    """
+
+    def setUp(self):
+        self.con = _build_fixture_db()
+        self.addCleanup(self.con.close)
+
+    def compile_frame(self, **kwargs):
+        options = {"target_offset": 1, "include_after_hours": False,
+                   "include_market_context": False,
+                   "include_industry_context": False}
+        options.update(kwargs)
+        query, params = construct_query("hour", **options)
+        frame = pd.read_sql(query, self.con, params=list(params))
+        return frame.sort_values("timestamp").reset_index(drop=True)
+
+    def test_only_session_bars_become_rows(self):
+        # Arrange - four of every seven bars in the fixture sit outside.
+        frame = self.compile_frame()
+        # Assert
+        self.assertFalse((frame["close"] == AFTER_HOURS_CLOSE).any())
+
+    def test_the_target_is_the_next_session_bar(self):
+        frame = self.compile_frame()
+        # Assert - 100 -> 110
+        self.assertAlmostEqual(frame.iloc[0]["target"], 0.10)
+
+    def test_the_last_bar_of_a_day_reaches_the_next_morning(self):
+        # Arrange - the case the old wall-clock window could not express: it
+        # either found nothing or found an after-hours print.
+        frame = self.compile_frame()
+        # Assert - 120 -> 200, crossing the night
+        self.assertAlmostEqual(frame.iloc[2]["target"], 200.0 / 120.0 - 1.0)
+
+    def test_the_final_bar_is_dropped_for_having_no_future(self):
+        # Arrange - LEAD returns NULL past the end of a company's series, and
+        # the magnitude filter removes it.
+        frame = self.compile_frame()
+        # Assert - six session bars, the last has no successor
+        self.assertEqual(len(frame), 5)
+
+    def test_lag_ratios_step_over_session_bars_too(self):
+        # Arrange - the first bar of day two lags to the last bar of day one
+        # (120), never to the after-hours print sitting between them.
+        frame = self.compile_frame(max_window=1, num_windows=1)
+        # Assert
+        self.assertAlmostEqual(frame.iloc[3]["close_ratio_lag_1"], 200.0 / 120.0)
+
+    def test_a_wider_offset_skips_the_right_number_of_bars(self):
+        # Arrange - offset 3 from the first bar of day one lands on the first
+        # bar of day two: 100 -> 200.
+        frame = self.compile_frame(target_offset=3)
+        # Assert
+        self.assertAlmostEqual(frame.iloc[0]["target"], 1.0)
+
+    def test_asking_for_after_hours_puts_them_back(self):
+        # Arrange - the inverse case, so the flag is proven to do something.
+        frame = self.compile_frame(include_after_hours=True)
+        # Assert
+        self.assertTrue((frame["close"] == AFTER_HOURS_CLOSE).any())
