@@ -589,6 +589,11 @@ def load_torch_state(folder, file_name):
     return torch.load(path)
 
 
+# Recorded in place of a filename when a run carries no news embeddings, so
+# the loader can hand back None rather than hunting for an archive.
+NO_EMBEDDINGS = "__none__"
+
+
 def save_embedding_lookup(folder: str, name: str, lookup: dict) -> str:
     """Save a news-id -> embedding mapping as one compressed archive.
 
@@ -601,11 +606,19 @@ def save_embedding_lookup(folder: str, name: str, lookup: dict) -> str:
     Args:
         folder: Organism version folder to write into.
         name: State key being saved, used as the filename stem.
-        lookup: Mapping of news id to embedding array.
+        lookup: Mapping of news id to embedding array, or None when the run
+            loaded no news at all.
 
     Returns:
-        The written file's name, to be stored in place of the object.
+        The written file's name, or NO_EMBEDDINGS when there was nothing to
+        write. load_data returns None for the lookup whenever num_news is 0, so
+        this has to survive it -- an organism that trained and backtested
+        perfectly should not be lost at the moment it saves.
     """
+    # Only None, not an empty dict: savez_compressed handles {} fine, and an
+    # organism that genuinely had an empty mapping should reload as one.
+    if lookup is None:
+        return NO_EMBEDDINGS
     file_name = f"{name}.npz"
     np.savez_compressed(os.path.join(folder, file_name), **lookup)
     return file_name
@@ -616,10 +629,14 @@ def load_embedding_lookup(folder: str, file_name: str) -> dict:
 
     Args:
         folder: Organism version folder.
-        file_name: Archive name recorded in knowledge.json.
+        file_name: Archive name recorded in knowledge.json, or NO_EMBEDDINGS.
 
     Returns:
-        Mapping of news id to embedding array.
+        Mapping of news id to embedding array, or None when the organism was
+        saved without any -- matching what load_data hands back at num_news 0,
+        so a resumed organism sees exactly what a fresh one does.
     """
+    if file_name == NO_EMBEDDINGS:
+        return None
     with np.load(os.path.join(folder, file_name)) as archive:
         return {key: archive[key] for key in archive.files}

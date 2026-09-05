@@ -1,10 +1,19 @@
 """Unit tests for src/prediction/pipeline_components.py."""
 
+import os
+import shutil
+import tempfile
 import unittest
 
+import numpy as np
 import pandas as pd
 
-from src.prediction.pipeline_components import filter_out_missing_data
+from src.prediction.pipeline_components import (
+    NO_EMBEDDINGS,
+    filter_out_missing_data,
+    load_embedding_lookup,
+    save_embedding_lookup,
+)
 
 
 
@@ -63,6 +72,57 @@ class TestIgnoreColsToleratesAbsentColumns(unittest.TestCase):
     def test_no_ignore_columns_at_all_is_fine(self):
         out = filter_out_missing_data(self.frame(), 0.9, ignore_cols=None)
         self.assertEqual(len(out), 2)
+
+
+class TestEmbeddingLookupRoundTrip(unittest.TestCase):
+    """A run with no news still has to be able to save itself.
+
+    load_data returns None for the lookup whenever num_news is 0. Passing that
+    to np.savez_compressed(**lookup) raises, which lost an organism that had
+    already trained and backtested successfully.
+    """
+
+    def setUp(self):
+        self.folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.folder, ignore_errors=True)
+
+    def test_no_lookup_writes_no_file(self):
+        # Arrange / Act
+        token = save_embedding_lookup(self.folder, "embedding_lookup", None)
+        # Assert
+        self.assertEqual(token, NO_EMBEDDINGS)
+        self.assertEqual(os.listdir(self.folder), [])
+
+    def test_an_empty_lookup_still_round_trips_as_empty(self):
+        # Arrange - an empty mapping is a real value, distinct from having no
+        # mapping at all, and savez_compressed handles it. dataset_test pins
+        # this contract; only None was ever broken.
+        token = save_embedding_lookup(self.folder, "embedding_lookup", {})
+        self.assertEqual(load_embedding_lookup(self.folder, token), {})
+
+    def test_reloading_absence_gives_back_none(self):
+        # Arrange - a resumed organism must see what a fresh one sees.
+        token = save_embedding_lookup(self.folder, "embedding_lookup", None)
+        # Assert
+        self.assertIsNone(load_embedding_lookup(self.folder, token))
+
+    def test_a_real_lookup_still_round_trips(self):
+        # Arrange - the relaxation must not break the path that matters when
+        # news is switched back on.
+        lookup = {"abc": np.arange(4, dtype=np.float32)}
+        # Act
+        token = save_embedding_lookup(self.folder, "embedding_lookup", lookup)
+        loaded = load_embedding_lookup(self.folder, token)
+        # Assert
+        self.assertEqual(list(loaded), ["abc"])
+        np.testing.assert_allclose(loaded["abc"], lookup["abc"])
+
+    def test_a_real_lookup_writes_exactly_one_file(self):
+        # Arrange - the whole point of this pair: ThePickler would otherwise
+        # write one pickle per embedding.
+        save_embedding_lookup(self.folder, "embedding_lookup",
+                              {str(i): np.zeros(2, dtype=np.float32) for i in range(50)})
+        self.assertEqual(len(os.listdir(self.folder)), 1)
 
 
 if __name__ == "__main__":
