@@ -34,12 +34,13 @@ class TestIgnoreColsToleratesAbsentColumns(unittest.TestCase):
         })
 
     def test_an_absent_ignore_column_is_skipped(self):
-        # Arrange / Act
+        # Arrange - 0.4, not 0.5: one null across the two checked columns is a
+        # ratio of exactly 0.5, and the threshold is inclusive.
         out = filter_out_missing_data(
-            self.frame(), 0.5,
+            self.frame(), 0.4,
             ignore_cols=["symbol", "timestamp", "news1_id"],
             no_tolerance_cols=["target"])
-        # Assert
+        # Assert - it ran at all, rather than raising on the absent column
         self.assertEqual(len(out), 1)
 
     def test_the_present_ignore_columns_still_do_their_job(self):
@@ -49,7 +50,7 @@ class TestIgnoreColsToleratesAbsentColumns(unittest.TestCase):
         frame.loc[1, "feature"] = None
         # Act
         out = filter_out_missing_data(
-            frame, 0.5, ignore_cols=["symbol", "timestamp", "news1_id"],
+            frame, 0.4, ignore_cols=["symbol", "timestamp", "news1_id"],
             no_tolerance_cols=["target"])
         # Assert
         self.assertEqual(len(out), 1)
@@ -123,6 +124,61 @@ class TestEmbeddingLookupRoundTrip(unittest.TestCase):
         save_embedding_lookup(self.folder, "embedding_lookup",
                               {str(i): np.zeros(2, dtype=np.float32) for i in range(50)})
         self.assertEqual(len(os.listdir(self.folder)), 1)
+
+
+class TestThresholdZeroDropsEveryNullRow(unittest.TestCase):
+    """Zero has to mean "no nulls", not "no rows".
+
+    The comparison was strict, so a threshold of 0 discarded the whole frame --
+    a ratio is never below zero. Making it inclusive gives the parameter the
+    meaning its name claims and lets a run skip imputation entirely.
+    """
+
+    def frame(self):
+        return pd.DataFrame({
+            "symbol": list("ABCD"),
+            "timestamp": [1, 2, 3, 4],
+            "target": [0.1, 0.2, 0.3, 0.4],
+            "a": [1.0, None, 1.0, 1.0],
+            "b": [1.0, 1.0, None, 1.0],
+            "c": [1.0, 1.0, 1.0, 1.0],
+        })
+
+    def filter(self, threshold):
+        return filter_out_missing_data(
+            self.frame(), threshold, ignore_cols=["symbol", "timestamp"],
+            no_tolerance_cols=["target"])
+
+    def test_zero_keeps_the_rows_with_no_nulls(self):
+        # Arrange / Act
+        kept = self.filter(0)
+        # Assert - two of four rows are clean
+        self.assertEqual(len(kept), 2)
+
+    def test_zero_leaves_nothing_for_the_imputer(self):
+        # Arrange - this is what removes MissForest from the run: impute
+        # returns immediately when the frame has no nulls.
+        kept = self.filter(0)
+        # Assert
+        self.assertEqual(kept.isna().sum().sum(), 0)
+
+    def test_zero_does_not_empty_the_frame(self):
+        # Arrange - the failure mode a strict comparison produced.
+        self.assertGreater(len(self.filter(0)), 0)
+
+    def test_a_row_exactly_at_the_threshold_is_kept(self):
+        # Arrange - one null across six columns is a ratio of 1/4 once the two
+        # ignored columns are removed, so a threshold of 0.25 admits it.
+        kept = self.filter(0.25)
+        # Assert
+        self.assertEqual(len(kept), 4)
+
+    def test_a_generous_threshold_still_leaves_work_to_impute(self):
+        # Arrange - the inclusive comparison must not quietly drop rows a
+        # tolerant threshold means to keep.
+        kept = self.filter(0.5)
+        self.assertEqual(len(kept), 4)
+        self.assertEqual(kept.isna().sum().sum(), 2)
 
 
 if __name__ == "__main__":

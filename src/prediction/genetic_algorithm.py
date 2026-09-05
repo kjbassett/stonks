@@ -549,8 +549,20 @@ def create_model_space(max_timestamp, min_timestamp):
         "dropout_rate": DiscreteOrdinal([0.0, 0.05, 0.1, 0.15]),
         "learning_rate": DiscreteOrdinal([3e-4, 1e-3, 3e-3]),
         # PINNED-EARLY GENE (filter_out_missing_data) — see news_history_threshold.
+        # Zero: a row with any null at all is dropped rather than filled.
+        #
+        # Measured on the 180-day frame, 1.45% of rows carry a null and they
+        # account for 0.0345% of cells -- 51,780 of 150 million. Almost all of
+        # them are the first bars of a company's series, where a lag ratio has
+        # nothing to look back at, so the value is not missing, it does not
+        # exist. Filling it invents data; dropping the row states the truth.
+        #
+        # It also removes MissForest from the run. impute already skips a frame
+        # with no nulls, so at this threshold it returns immediately instead of
+        # fitting random forests across 2.83M rows to reconstruct fifty thousand
+        # cells -- about 20 of the 32 hours generation 1 was going to cost.
         "missing_data_%_threshold": DiscreteOrdinal(
-            [0.1]  # [0.05, 0.2]
+            [0]  # [0.05, 0.1, 0.2]
         ),  # threshold of % of missing data to remove pt.
         # 30 passes of BATCHES_BEFORE_VALIDATION is a little over one epoch, so
         # a model has to stop improving across a whole pass over the data before

@@ -225,7 +225,11 @@ def filter_out_missing_data(
     structured_data = structured_data[structured_data.columns.difference(ignore_cols)]
     n = len(structured_data)
     missing_data_ratio = structured_data.isnull().sum(axis=1) / structured_data.shape[1]
-    filt = missing_data_ratio < missing_data_threshold
+    # Inclusive, so the threshold reads as "the most missing data a row may
+    # have" -- which is what its name says. It also makes 0 mean something: no
+    # nulls at all. Under a strict comparison a threshold of 0 discards every
+    # row, because a ratio is never below zero.
+    filt = missing_data_ratio <= missing_data_threshold
     structured_data = structured_data[filt]
     if not ignore_df.empty:
         ignore_df = ignore_df[filt]
