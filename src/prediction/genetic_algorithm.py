@@ -455,8 +455,25 @@ def create_model_space(max_timestamp, min_timestamp):
         "num_windows": DiscreteOrdinal(
             [3, 6]  # [5, 10, 15]
         ),  # number of points in time behind current row to compare for trends
+        # Off, and the reason is worth stating because turning it back on costs
+        # hours per data pipeline rather than minutes.
+        #
+        # The news join has no usable index: EXPLAIN QUERY PLAN shows
+        # "SCAN n1 LEFT-JOIN" against the materialized RankedNews CTE, so it is
+        # rescanned once per outer row. Measured on a 20-day window, the same
+        # query runs in 24s at num_news=0 and does not finish in 560s at
+        # num_news=1. Over 180 days that is the difference between minutes and
+        # most of a day, per pipeline, and this search builds several.
+        #
+        # Nothing is lost meanwhile. text_subnet_n_layers is pinned to 0 below,
+        # so the embeddings were being joined at that price and then handed to a
+        # subnet with no layers -- NumericalModel drops them outright when
+        # text_input_dim is 0. News reaches 2.8% of hourly bars and the search
+        # has zeroed this subnet twice.
+        #
+        # Re-enabling it needs the join indexed first.
         "num_news": DiscreteOrdinal(
-            [1]
+            [0]  # [1]
         ),  # number of news articles previous to the current row to include
         # PINNED-EARLY GENE. Consumed by load_data, the very first gene, so its
         # value is part of every organism's DNA prefix. ezmt keys its result cache
