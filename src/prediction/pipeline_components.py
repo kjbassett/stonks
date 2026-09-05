@@ -213,6 +213,13 @@ def filter_out_missing_data(
     ignore_cols = format_ignore_cols(ignore_cols)
     no_tolerance_cols = format_ignore_cols(no_tolerance_cols)
 
+    # Ignore what is there, rather than demanding it. Which columns exist is
+    # decided by hyperparameters -- the news columns only appear when num_news
+    # is above zero -- so a caller naming them cannot know whether this
+    # organism has them. no_tolerance_cols stays strict below: a column whose
+    # nulls must drop a row is one the caller is asserting exists.
+    ignore_cols = [c for c in ignore_cols if c in structured_data.columns]
+
     # filter out rows if the percentage of missing values is above the threshold
     ignore_df = structured_data[ignore_cols]
     structured_data = structured_data[structured_data.columns.difference(ignore_cols)]
