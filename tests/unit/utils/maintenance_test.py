@@ -1,0 +1,168 @@
+"""Unit tests for src/utils/maintenance.py."""
+
+import unittest
+from unittest.mock import AsyncMock, patch
+
+from src.utils.maintenance import (
+    DEFAULT_BACKUP_PATH,
+    run_all_maintenance,
+    run_maintenance,
+)
+
+
+def fake_steps(names, failing=()):
+    """Build (label, AsyncMock) pairs, optionally raising on some."""
+    steps = []
+    for name in names:
+        mock = AsyncMock()
+        if name in failing:
+            mock.side_effect = RuntimeError(f"{name} broke")
+        steps.append((name, mock))
+    return steps
+
+
+class MaintenanceTestCase(unittest.IsolatedAsyncioTestCase):
+
+    def patch_steps(self, steps):
+        patcher = patch("src.utils.maintenance._ordered_steps", return_value=steps)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+
+class TestRunMaintenance(MaintenanceTestCase):
+
+    async def test_every_step_runs(self):
+        # Arrange
+        steps = fake_steps(["a", "b", "c"])
+        self.patch_steps(steps)
+        # Act
+        await run_maintenance()
+        # Assert
+        for _label, step in steps:
+            step.assert_awaited_once()
+
+    async def test_steps_run_in_the_order_given(self):
+        # Arrange - the order is load-bearing: aggregations read what the fills
+        # wrote, and the backup has to see all of it.
+        calls = []
+        steps = [(name, AsyncMock(side_effect=lambda n=name: calls.append(n)))
+                 for name in ("first", "second", "third")]
+        self.patch_steps(steps)
+        # Act
+        await run_maintenance()
+        # Assert
+        self.assertEqual(calls, ["first", "second", "third"])
+
+    async def test_each_step_reports_success(self):
+        self.patch_steps(fake_steps(["a", "b"]))
+        results = await run_maintenance()
+        self.assertTrue(all(v.startswith("ok in") for v in results.values()))
+
+    async def test_a_failing_step_does_not_stop_the_rest(self):
+        # Arrange - stopping would skip the backup, and every step is
+        # idempotent, so continuing is safe.
+        steps = fake_steps(["a", "b", "c"], failing=["b"])
+        self.patch_steps(steps)
+        # Act
+        await run_maintenance()
+        # Assert
+        steps[2][1].assert_awaited_once()
+
+    async def test_a_failure_is_recorded_rather_than_swallowed(self):
+        self.patch_steps(fake_steps(["a", "b"], failing=["a"]))
+        results = await run_maintenance()
+        self.assertTrue(results["a"].startswith("failed:"))
+        self.assertIn("a broke", results["a"])
+
+    async def test_an_empty_sequence_returns_nothing(self):
+        # Arrange - invalid configuration, not a crash.
+        self.patch_steps([])
+        self.assertEqual(await run_maintenance(), {})
+
+    async def test_the_backup_path_reaches_the_steps(self):
+        # Arrange - it is the one argument the sequence takes.
+        with patch("src.utils.maintenance._ordered_steps",
+                   return_value=[]) as ordered:
+            await run_maintenance("D:/elsewhere")
+        # Assert
+        ordered.assert_called_once_with("D:/elsewhere")
+
+
+class TestOrderedSteps(unittest.TestCase):
+    """The real sequence, without running any of it."""
+
+    def steps(self):
+        from src.utils.maintenance import _ordered_steps
+        return [label for label, _step in _ordered_steps(DEFAULT_BACKUP_PATH)]
+
+    def test_the_backup_runs_last(self):
+        # Arrange - it closes and reopens the connection, and should contain
+        # everything the run produced.
+        self.assertEqual(self.steps()[-1], "backup")
+
+    def test_the_calendar_runs_first(self):
+        # Arrange - session boundaries decide which bars every derived table
+        # even looks at.
+        self.assertEqual(self.steps()[0], "market calendar")
+
+    def test_splits_are_cleared_before_data_is_refilled(self):
+        # Arrange - the other way round refetches around stale prices.
+        labels = self.steps()
+        self.assertLess(labels.index("split adjustments"),
+                        labels.index("fill trading data"))
+
+    def test_aggregations_run_after_the_fills(self):
+        # Arrange - a bar aggregated from a half-filled hour is silently wrong
+        # rather than missing.
+        labels = self.steps()
+        self.assertLess(labels.index("fill trading data"),
+                        labels.index("hourly aggregations"))
+
+    def test_derived_tables_run_after_the_hourly_aggregation(self):
+        labels = self.steps()
+        for derived in ("industry performance", "company bar metrics"):
+            with self.subTest(table=derived):
+                self.assertLess(labels.index("hourly aggregations"),
+                                labels.index(derived))
+
+    def test_statistics_are_rebuilt_before_optimising(self):
+        labels = self.steps()
+        self.assertLess(labels.index("analyze"), labels.index("optimize"))
+
+    def test_every_step_is_callable_without_arguments(self):
+        # Arrange - run_maintenance awaits each with no arguments, so a step
+        # needing one would fail only at runtime.
+        from src.utils.maintenance import _ordered_steps
+        import inspect
+        for label, step in _ordered_steps(DEFAULT_BACKUP_PATH):
+            with self.subTest(step=label):
+                target = step.func if hasattr(step, "func") else step
+                required = [
+                    p for name, p in inspect.signature(target).parameters.items()
+                    if p.default is inspect.Parameter.empty
+                ]
+                bound = len(getattr(step, "args", ()))
+                self.assertLessEqual(len(required) - bound, 0)
+
+
+class TestPluginWrapper(unittest.IsolatedAsyncioTestCase):
+
+    async def test_it_forwards_to_run_maintenance(self):
+        with patch("src.utils.maintenance.run_maintenance",
+                   new=AsyncMock(return_value={"a": "ok in 0s"})) as runner:
+            result = await run_all_maintenance("D:/elsewhere")
+        runner.assert_awaited_once_with("D:/elsewhere")
+        self.assertEqual(result, {"a": "ok in 0s"})
+
+    async def test_it_defaults_to_the_configured_backup_path(self):
+        with patch("src.utils.maintenance.run_maintenance",
+                   new=AsyncMock(return_value={})) as runner:
+            await run_all_maintenance()
+        runner.assert_awaited_once_with(DEFAULT_BACKUP_PATH)
+
+    def test_it_is_registered_as_a_plugin(self):
+        self.assertTrue(getattr(run_all_maintenance, "is_plugin", False))
+
+
+if __name__ == "__main__":
+    unittest.main()
