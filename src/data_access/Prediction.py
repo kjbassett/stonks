@@ -9,7 +9,7 @@ from src.data_access.db.async_database import AsyncDatabase
 _CREATE_TABLE = """
 CREATE TABLE IF NOT EXISTS Prediction (
     id               INTEGER PRIMARY KEY AUTOINCREMENT,
-    model_id         INTEGER NOT NULL REFERENCES Model(id),
+    model_id         INTEGER NOT NULL REFERENCES ezmt_Model(id),
     symbol           TEXT NOT NULL,
     timestamp        INTEGER NOT NULL,
     close            REAL,

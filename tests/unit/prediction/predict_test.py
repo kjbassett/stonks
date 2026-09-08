@@ -54,8 +54,8 @@ class TestPredictLatestDataSendResults(unittest.IsolatedAsyncioTestCase):
         mock_model.folder = "organisms/stonk/v1"
         mock_model.run = AsyncMock(return_value=predictions)
 
-        mock_model_dao = MagicMock()
-        mock_model_dao.get_id = AsyncMock(return_value=1)
+        mock_store = MagicMock()
+        mock_store.get_winner_id = AsyncMock(return_value=1)
         mock_prediction_dao = MagicMock()
         mock_prediction_dao.save = AsyncMock()
 
@@ -68,8 +68,9 @@ class TestPredictLatestDataSendResults(unittest.IsolatedAsyncioTestCase):
         ) as mock_dm, patch(
             "src.prediction.predict.send_email"
         ) as mock_send_email:
+            mock_dm.training_store = mock_store
             mock_dm.get_dao.side_effect = lambda name: (
-                mock_model_dao if name == "Model" else mock_prediction_dao
+                mock_prediction_dao if name == "Prediction" else mock_prediction_dao
             )
             from src.prediction.predict import predict_latest_data
             await predict_latest_data("stonk", send_results=True, recipients=recipients)

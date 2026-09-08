@@ -49,7 +49,7 @@ async def predict_latest_data(
             from src.data_sources.watchlist import set_active_symbols
             set_active_symbols(None)
 
-    model_id = await dao_manager.get_dao("Model").get_id(name, resolved_version)
+    model_id = await dao_manager.training_store.get_winner_id(name, resolved_version)
     if model_id is None:
         raise ValueError(
             f"No Model row found for organism '{name}' version '{resolved_version}'. "

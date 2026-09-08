@@ -3,6 +3,7 @@ import importlib.util
 import logging
 import os
 
+from ezmt.storage import TrainingStore
 from src.data_access.base_dao import BaseDAO
 from src.data_access.db.async_database import AsyncDatabase
 from src.utils.market_calendar import earliest_market_time
@@ -24,6 +25,10 @@ class DAOManager:
     async def initialize(self):
         name = os.path.join(config["db_folder"], config["db_name"])
         self.db = AsyncDatabase(name)
+        # ezmt owns its training tables. Pointed at this same file so
+        # Prediction's foreign key to ezmt_Model stays enforced -- SQLite does
+        # not enforce one across attached databases.
+        self.training_store = TrainingStore(name)
 
         await self.load_default_daos()
         await self.load_custom_daos()

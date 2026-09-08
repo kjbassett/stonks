@@ -1,6 +1,7 @@
 import logging
 import os
 import shutil
+import time
 import matplotlib.pyplot as plt
 from ezmt.hyperparameters import (
     ContinuousRange,
@@ -157,40 +158,20 @@ async def run_genetic_algorithm(
         # debris.
         save_organisms=save_organisms,
         cleanup_temp=cleanup_temp,
-    )
-    # The summary carries every organism of every generation. It is the only
-    # record of the losing ones once save_organisms="best" prunes their folders.
-    model, summary = await mt.run(run_name, log_states=_parse_log_states(log_states))
-    run_dao = dao_manager.get_dao("TrainingRun")
-    run_id = await run_dao.start(
-        run_name,
-        summary["version"],
-        pop_size=summary.get("pop_size"),
-        generations=summary.get("generations"),
+        # ezmt writes the run and every organism itself; only the winner's
+        # metrics come from here, since it is the one still hydrated.
+        database_path=dao_manager.training_store.database_path,
         notes=notes,
-        started_at=summary.get("started_at"),
     )
-    await log_population(run_id, summary)
-    # Logged separately from the rest of the population because it is the only
-    # organism still hydrated -- its data quality report, predictions and
-    # trading metrics are all in memory, and the losers' are not.
-    # ModelTuner.score_fitness populates both model.score and model.fitness.
-    await log_organism_version(
-        model,
-        fitness=model.fitness,
-        training_run_id=run_id,
-        generation=summary["best"]["generation"],
-        organism_index=summary["best"]["organism_index"],
-        is_winner=True,
-    )
-    await run_dao.finish(run_id, finished_at=summary.get("finished_at"))
+    model, summary = await mt.run(run_name, log_states=_parse_log_states(log_states))
+    await attach_winner_metrics(model, summary["winner_model_id"])
     _log.info(
         "Logged training run %s (%s): %s organisms, winner scored %s",
         run_name, summary["version"],
         sum(len(g["organisms"]) for g in summary["generations_detail"]),
         summary["best"]["score"],
     )
-    return run_id
+    return summary["training_run_id"]
 
 
 @plugin()
@@ -236,20 +217,10 @@ async def run_short_genetic_algorithm(
     # regardless of when/whether the organism is saved.
     model.score = result
     model.save()
-    # A run of one, but still a run: without a row here the organism's Model
-    # row would carry a dangling NULL training_run_id and its notes would have
-    # nowhere to live.
-    resolved_version = model.folder.rsplit("/", 1)[-1]
-    run_dao = dao_manager.get_dao("TrainingRun")
-    run_id = await run_dao.start(
-        model.name, resolved_version, pop_size=1, generations=1, notes=notes
-    )
-    # No ModelTuner involved on this path, so there's no population to compute a
-    # relative fitness against — log None rather than the object's stale default (0).
-    await log_organism_version(
-        model, fitness=None, training_run_id=run_id, is_winner=True
-    )
-    await run_dao.finish(run_id)
+    # A run of one, but still a run, so its notes and score have somewhere to
+    # live. No ModelTuner here, so there is no population to compute a relative
+    # fitness against.
+    await record_single_organism(model, notes)
     _log.info("GA run complete: %s", result)
 
 
@@ -257,12 +228,10 @@ async def run_short_genetic_algorithm(
 async def backfill_model_version(
     name: str, version: str, organisms_dir: str = "H:/organisms", notes: str = None
 ) -> int:
-    """Retroactively log an on-disk organism version to Model.
+    """Retroactively record an on-disk organism version.
 
-    For organism versions saved before the Model-logging feature existed (or
-    otherwise missing their Model row) — loads dna/parameters/knowledge
-    straight from the organism's saved folder and logs them via
-    log_organism_version.
+    For versions saved before runs were recorded, or otherwise missing their
+    row: loads dna, parameters and knowledge from the saved folder.
 
     Args:
         name: Organism name.
@@ -281,123 +250,103 @@ async def backfill_model_version(
     # (None) rather than the misleading fixed 0.
     model.score = None
     if notes is None:
-        notes = "Backfilled from on-disk organism data; predates Model-logging feature."
-    run_dao = dao_manager.get_dao("TrainingRun")
-    run_id = await run_dao.start(name, version, notes=notes)
-    return await log_organism_version(
-        model, fitness=None, training_run_id=run_id, is_winner=True
+        notes = "Backfilled from on-disk organism data; predates run recording."
+    return await record_single_organism(model, notes)
+
+
+def build_single_organism_summary(model, fitness: float | None = None) -> dict:
+    """Shape one organism as a run summary, so it records like any other.
+
+    run_short_genetic_algorithm and the backfill train a single organism outside
+    the tuner. Building the same structure lets them reuse the store rather than
+    writing a second insert path.
+
+    Args:
+        model: The organism, already saved so its folder names the version.
+        fitness: Population-relative fitness, or None when there is no
+            population to compare against.
+
+    Returns:
+        A summary matching ModelTuner.run's.
+    """
+    now = int(time.time())
+    organism = {
+        "generation": 1,
+        "organism_index": 0,
+        "score": model.score,
+        "fitness": fitness,
+        "dna": dna2str(model.dna, model.parameters),
+        "parameters": model.parameters,
+        "folder": "1/0",
+    }
+    return {
+        "run_name": model.name,
+        "version": model.folder.rsplit("/", 1)[-1],
+        "started_at": now,
+        "finished_at": now,
+        "pop_size": 1,
+        "generations": 1,
+        "goal": "max",
+        "best": {k: organism[k] for k in
+                 ("generation", "organism_index", "score", "folder")},
+        "generations_detail": [{"generation": 1, "organisms": [organism]}],
+    }
+
+
+async def record_single_organism(model, notes: str = None) -> int:
+    """Save a one-organism run and attach its metrics.
+
+    Args:
+        model: The organism, already saved.
+        notes: Free text describing the run.
+
+    Returns:
+        The organism's row id.
+    """
+    ids = await dao_manager.training_store.save_run(
+        build_single_organism_summary(model), notes
     )
+    await attach_winner_metrics(model, ids["winner_model_id"])
+    return ids["winner_model_id"]
 
 
-async def log_population(run_id: int, summary: dict) -> int:
-    """Record every organism of every generation of a finished run.
+async def attach_winner_metrics(model, model_id: int) -> None:
+    """Store the winning organism's data quality and performance metrics.
 
-    Losing organisms have no hydrated knowledge -- only the winner is loaded
-    back -- so these rows carry score, fitness and hyperparameters and nothing
-    else. That is the whole point: their folders are pruned once the run ends,
-    and without these rows a population of eight leaves one surviving result and
-    seven that never existed.
-
-    The winner is skipped here and logged by log_organism_version, which has its
-    metrics.
+    Separate from recording the population because only the winner is loaded
+    back with its knowledge; the losers' folders are already pruned.
 
     Args:
-        run_id: The TrainingRun these organisms belong to.
-        summary: ModelTuner.run's summary.
-
-    Returns:
-        How many rows were written.
+        model: The hydrated winning organism.
+        model_id: Its row id.
     """
-    dao = dao_manager.get_dao("Model")
-    best = summary["best"]
-    written = 0
-    for generation in summary["generations_detail"]:
-        for organism in generation["organisms"]:
-            if (organism["generation"], organism["organism_index"]) == (
-                best["generation"], best["organism_index"]
-            ):
-                continue
-            await dao.log_version(
-                summary["run_name"],
-                summary["version"],
-                score=organism["score"],
-                fitness=organism["fitness"],
-                parameters=organism["parameters"],
-                dna_summary=organism["dna"],
-                training_run_id=run_id,
-                generation=organism["generation"],
-                organism_index=organism["organism_index"],
-            )
-            written += 1
-    return written
-
-
-async def log_organism_version(
-    model,
-    fitness: float | None,
-    training_run_id: int | None = None,
-    generation: int | None = None,
-    organism_index: int | None = None,
-    is_winner: bool = False,
-) -> int:
-    """Persist a hydrated organism's score, hyperparameters and metrics.
-
-    Args:
-        model: The Organism that was just saved (model.save() must already
-            have run so model.folder reflects the final version).
-        fitness: Population-relative fitness, or None when this run didn't go
-            through ModelTuner (model.fitness would otherwise be a stale
-            uninitialized 0, not a real "not applicable" signal).
-        training_run_id: The TrainingRun this organism belongs to.
-        generation: 1-based generation, or None outside a tuner run.
-        organism_index: Position in that generation's population.
-        is_winner: True for the organism its run selected.
-
-    Returns:
-        The new Model row's id.
-    """
-    resolved_version = model.folder.rsplit("/", 1)[-1]
     knowledge = model.knowledge or {}
-
-    # data_quality_metrics: properties of the *input data* (feature ranges,
-    # outliers, loss spikes). classification_metrics is about how well the
-    # *model* performs, so it moves to model_performance instead.
+    # data_quality_metrics describes the *input data* -- feature ranges,
+    # outliers, loss spikes. classification_metrics is about the model, so it
+    # moves to model_performance.
     data_quality_metrics = dict(knowledge.get("data_quality_report") or {})
     classification_metrics = data_quality_metrics.pop("classification_metrics", None)
 
-    predictions_df = knowledge.get("predictions")
+    predictions = knowledge.get("predictions")
     final_mse = (
-        float(((predictions_df["target"] - predictions_df["prediction"]) ** 2).mean())
-        if predictions_df is not None and not predictions_df.empty
+        float(((predictions["target"] - predictions["prediction"]) ** 2).mean())
+        if predictions is not None and not predictions.empty
         else None
     )
-    model_performance = {
-        "classification_metrics": classification_metrics,
-        # The same measure over only the predictions the strategy allocated
-        # weight to. classification_metrics scores the network; this scores the
-        # slice that reached the equity curve, and the gap is what the selection
-        # rules are worth.
-        "selected_classification_metrics": knowledge.get(
-            "selected_classification_metrics"
-        ),
-        "final_mse": final_mse,
-        "warmup_mse": knowledge.get("warmup_mse"),
-        "final_nll": knowledge.get("val_loss"),
-    }
-
-    return await dao_manager.get_dao("Model").log_version(
-        model.name,
-        resolved_version,
-        score=model.score,
-        fitness=fitness,
-        parameters=model.parameters,
-        dna_summary=dna2str(model.dna, model.parameters),
-        data_quality_metrics=data_quality_metrics or None,
-        model_performance=model_performance,
-        training_run_id=training_run_id,
-        generation=generation,
-        organism_index=organism_index,
-        is_winner=is_winner,
+    await dao_manager.training_store.update_model_metrics(
+        model_id,
+        data_quality_metrics or None,
+        {
+            "classification_metrics": classification_metrics,
+            # The same measure over only the predictions the strategy allocated
+            # weight to. The gap between the two is what selection is worth.
+            "selected_classification_metrics": knowledge.get(
+                "selected_classification_metrics"
+            ),
+            "final_mse": final_mse,
+            "warmup_mse": knowledge.get("warmup_mse"),
+            "final_nll": knowledge.get("val_loss"),
+        },
     )
 
 

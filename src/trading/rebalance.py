@@ -40,7 +40,7 @@ async def run_rebalance(
         paper_trading: When True, paper-trades instead of using real capital.
         adapt_policy: When True, let the policy update on live returns.
     """
-    model_id = await dao_manager.get_dao("Model").get_id(model_name, model_version)
+    model_id = await dao_manager.training_store.get_winner_id(model_name, model_version)
     recommendations = (
         await dao_manager.get_dao("Prediction").load_latest(model_id)
         if model_id is not None
