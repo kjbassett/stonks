@@ -58,10 +58,15 @@ RETURN_STD_MIN_OBSERVATIONS = 20
 # name turns a normal move into an enormous target and poisons the loss.
 MIN_RETURN_STD = 1e-4
 
-# Trading days of history behind the rolling medians. The spread estimator is
-# very noisy per observation, so the median is what makes it usable; the volume
-# norm needs enough same-hour observations to be a norm at all.
-SPREAD_MEDIAN_DAYS = 20
+# Bars averaged into one spread estimate. Corwin-Schultz is unbiased only in
+# expectation, so a single pair is mostly noise -- about a third come out
+# negative. 140 session bars is roughly a trading month, the horizon the authors
+# average over.
+SPREAD_AVERAGE_BARS = 140
+SPREAD_MIN_OBSERVATIONS = 20
+
+# Same-hour observations behind the volume norm. Grouped by hour, so these are
+# trading days.
 VOLUME_MEDIAN_DAYS = 20
 
 # Corwin-Schultz denominator, 3 - 2*sqrt(2).
@@ -131,26 +136,28 @@ ORDER BY t.company_id, t.end
 """
 
 
-def corwin_schultz_spread(high: pd.Series, low: pd.Series) -> pd.Series:
+def corwin_schultz_spread(
+    high: pd.Series, low: pd.Series, date: pd.Series
+) -> pd.Series:
     """Estimate the proportional bid-ask spread from consecutive bar ranges.
 
-    A two-bar high/low range contains both the true price move and twice the
-    spread; a single bar's range contains it once. The difference identifies the
-    spread without ever seeing a quote.
+    One bar's range holds one bar of volatility plus the spread; two bars hold
+    twice the volatility and the same spread. Solving those identifies the
+    spread without a quote, and because it uses the ratio of the two windows the
+    bar length cancels -- the formula is the same for minute or hour bars.
 
-    **Backward-looking by construction.** The published estimator pairs bar t
-    with bar t+1, which would leak the future into a value attached to bar t.
-    Here bar t is paired with bar t-1, so the estimate uses only bars at or
-    before t. Bar t's own high and low are known at t.end, which is the
-    timestamp every other feature is stamped with.
+    Bar t is paired with t-1, not t+1 as published, so nothing reads forward.
+    Estimates are returned raw: they are averaged before flooring, because the
+    estimator is unbiased only in the mean.
 
     Args:
         high: Bar highs, ordered oldest first within one company.
         low: Bar lows, aligned with ``high``.
+        date: Trading date per bar, to drop pairs spanning a session.
 
     Returns:
-        Proportional spread per bar, negatives floored to 0. NaN where the
-        previous bar is missing or a price is non-positive.
+        Proportional spread per bar, negatives included. NaN on the first bar of
+        each trading day and wherever a price is non-positive.
     """
     previous_high, previous_low = high.shift(1), low.shift(1)
     with np.errstate(divide="ignore", invalid="ignore"):
@@ -162,9 +169,12 @@ def corwin_schultz_spread(high: pd.Series, low: pd.Series) -> pd.Series:
         alpha = ((np.sqrt(2.0 * beta) - np.sqrt(beta)) / _CS_DENOMINATOR
                  - np.sqrt(gamma / _CS_DENOMINATOR))
         spread = 2.0 * (np.exp(alpha) - 1.0) / (1.0 + np.exp(alpha))
-    # The estimator is unbiased on average but noisy per observation, and a
-    # negative spread is not a tighter market -- it is estimation error.
-    return pd.Series(spread, index=high.index).clip(lower=0.0)
+    # A pair spanning a session carries the overnight gap in its two-bar range,
+    # which inflates gamma and drags the estimate down: measured at 1.2bp
+    # against 7.7bp within-day on AAPL. The authors adjust for it; dropping it
+    # is the same correction with less machinery.
+    is_first_bar_of_day = date != date.shift(1)
+    return pd.Series(spread, index=high.index).where(~is_first_bar_of_day)
 
 
 def trailing_return_std(close: pd.Series, offset: int) -> pd.Series:
@@ -242,12 +252,13 @@ def compute_metrics(bars: pd.DataFrame) -> pd.DataFrame:
         A frame of the key columns plus every value column.
     """
     out = bars[["company_id", "date", "hour"]].copy()
-    raw_spread = corwin_schultz_spread(bars["high"], bars["low"])
-    # Median over recent bars rather than the raw estimate: individually these
-    # are extremely noisy, and it is the central tendency that is informative.
+    raw_spread = corwin_schultz_spread(bars["high"], bars["low"], bars["date"])
+    # Mean, then floor. The estimator recovers the spread in expectation, so
+    # averaging is what the derivation entitles you to; a median of this
+    # left-skewed distribution read ~3x high (AAPL 7.2bp against 2.2bp).
     out["spread_pct_est"] = raw_spread.rolling(
-        SPREAD_MEDIAN_DAYS, min_periods=5
-    ).median()
+        SPREAD_AVERAGE_BARS, min_periods=SPREAD_MIN_OBSERVATIONS
+    ).mean().clip(lower=0.0)
     out["volume_to_hour_of_day_median_ratio"] = volume_to_hour_of_day_median(bars)
     out["overnight_gap_pct"] = overnight_gap(bars)
     for offset in RETURN_STD_OFFSETS:

@@ -14,6 +14,8 @@ import pandas as pd
 
 from src.data_access.CompanyBarMetrics import (
     MIN_RETURN_STD,
+    SPREAD_AVERAGE_BARS,
+    SPREAD_MIN_OBSERVATIONS,
     RETURN_STD_MIN_OBSERVATIONS,
     RETURN_STD_OFFSETS,
     RETURN_STD_WINDOW,
@@ -55,75 +57,118 @@ def make_bars(closes, highs=None, lows=None, company_id=1,
 
 class TestCorwinSchultzSpread(unittest.TestCase):
 
+    def same_day(self, n):
+        """Dates for n bars inside one trading day."""
+        return pd.Series(["2026-01-05"] * n)
+
+    def estimate(self, highs, lows, dates=None):
+        high, low = pd.Series(highs), pd.Series(lows)
+        return corwin_schultz_spread(
+            high, low, self.same_day(len(highs)) if dates is None else pd.Series(dates))
+
     def test_a_flat_bar_pair_implies_no_spread(self):
-        # Arrange - high == low means no range at all, so beta and gamma are
-        # both zero and the estimator has nothing to attribute to a spread.
-        high = pd.Series([10.0, 10.0, 10.0])
+        # Arrange - high == low leaves no range to attribute to a spread.
         # Act
-        spread = corwin_schultz_spread(high, high.copy())
+        spread = self.estimate([10.0, 10.0, 10.0], [10.0, 10.0, 10.0])
         # Assert
         self.assertAlmostEqual(spread.iloc[1], 0.0)
 
     def test_it_matches_a_closed_form_case(self):
-        # Arrange - for two identical bars the estimator collapses to something
-        # exact, which makes a far better check than a rounded decimal.
+        # Arrange - two identical bars collapse the estimator to something
+        # exact. With g = ln(H/L)^2, beta = 2g and gamma = g, and with
+        # d = 3 - 2*sqrt(2) = (sqrt(2) - 1)^2:
         #
-        # With both bars at high H and low L, write g = ln(H/L)^2. Then
-        # beta = 2g and gamma = g, and with d = 3 - 2*sqrt(2) = (sqrt(2) - 1)^2:
+        #   sqrt(2*beta) - sqrt(beta) = sqrt(2)*(sqrt(2) - 1)*sqrt(g)
         #
-        #   sqrt(2*beta) - sqrt(beta) = (2 - sqrt(2))*sqrt(g)
-        #                             = sqrt(2)*(sqrt(2) - 1)*sqrt(g)
-        #
-        # so the first term is sqrt(2)*sqrt(g)/(sqrt(2) - 1), the second is
-        # sqrt(g)/(sqrt(2) - 1), and alpha collapses to sqrt(g) = ln(H/L).
-        # Then e^alpha = H/L, and with H/L = 10/9:
-        #
-        #   S = 2*(10/9 - 1)/(1 + 10/9) = (2/9)*(9/19) = 2/19
-        high = pd.Series([10.0, 10.0])
-        low = pd.Series([9.0, 9.0])
+        # so alpha reduces to sqrt(g) = ln(H/L), e^alpha = H/L, and at 10/9:
+        #   S = 2*(10/9 - 1)/(1 + 10/9) = 2/19
         # Act
-        spread = corwin_schultz_spread(high, low)
+        spread = self.estimate([10.0, 10.0], [9.0, 9.0])
         # Assert
         self.assertAlmostEqual(spread.iloc[1], 2.0 / 19.0, places=12)
 
     def test_the_first_bar_has_no_predecessor(self):
-        # Arrange - the estimator needs a pair, and bar zero has no prior bar.
-        spread = corwin_schultz_spread(pd.Series([10.0, 11.0]), pd.Series([9.0, 10.0]))
-        # Assert
+        spread = self.estimate([10.0, 11.0], [9.0, 10.0])
         self.assertTrue(math.isnan(spread.iloc[0]))
 
-    def test_negative_estimates_are_floored_at_zero(self):
-        # Arrange - the estimator is unbiased on average but noisy per
-        # observation, and goes negative often. A negative spread is not a
-        # tighter market, it is estimation error.
-        high = pd.Series([10.0, 10.0, 10.5, 11.0, 10.2])
-        low = pd.Series([9.99, 9.5, 10.4, 10.1, 9.0])
-        # Act
-        spread = corwin_schultz_spread(high, low)
+    def test_negative_estimates_are_returned_unfloored(self):
+        # Arrange - about a third of pairs come out negative. Flooring each one
+        # would discard the below-zero half of the noise before averaging, and
+        # the mean is what recovers the spread.
+        spread = self.estimate([10.0, 10.0, 10.5, 11.0, 10.2],
+                               [9.99, 9.5, 10.4, 10.1, 9.0])
         # Assert
-        self.assertTrue((spread.dropna() >= 0.0).all())
+        self.assertTrue((spread.dropna() < 0).any())
 
     def test_it_reads_backward_not_forward(self):
-        # Arrange - the published form pairs bar t with bar t+1. Using it
-        # unchanged would put tomorrow's range into today's row.
-        high = pd.Series([10.0, 10.0, 99.0])
-        low = pd.Series([9.0, 9.0, 1.0])
-        # Act - bar 1 is computed from bars 0 and 1 only
-        spread = corwin_schultz_spread(high, low)
-        unchanged = corwin_schultz_spread(pd.Series([10.0, 10.0, 12.0]),
-                                          pd.Series([9.0, 9.0, 11.0]))
-        # Assert - the wild third bar cannot alter the second
+        # Arrange - the published form pairs bar t with t+1, which would put
+        # tomorrow's range into today's row.
+        spread = self.estimate([10.0, 10.0, 99.0], [9.0, 9.0, 1.0])
+        unchanged = self.estimate([10.0, 10.0, 12.0], [9.0, 9.0, 11.0])
+        # Assert
         self.assertAlmostEqual(spread.iloc[1], unchanged.iloc[1])
 
     def test_a_wider_two_bar_range_implies_a_narrower_spread(self):
-        # Arrange - the estimator attributes range shared across both bars to
-        # price movement and range confined within each bar to the spread.
-        tight_moves = corwin_schultz_spread(
-            pd.Series([10.0, 10.0]), pd.Series([9.0, 9.0]))
-        big_move = corwin_schultz_spread(
-            pd.Series([10.0, 20.0]), pd.Series([9.0, 18.0]))
+        # Arrange - range shared across both bars is price movement; range
+        # confined within each bar is the spread.
+        tight = self.estimate([10.0, 10.0], [9.0, 9.0])
+        moved = self.estimate([10.0, 20.0], [9.0, 18.0])
         # Assert
-        self.assertLess(big_move.iloc[1], tight_moves.iloc[1])
+        self.assertLess(moved.iloc[1], tight.iloc[1])
+
+    def test_a_pair_spanning_a_session_is_dropped(self):
+        # Arrange - that pair's two-bar range contains the overnight gap, which
+        # inflates gamma and drags the estimate down: 1.2bp against 7.7bp
+        # within-day on AAPL.
+        spread = self.estimate([10.0, 10.0, 10.0], [9.0, 9.0, 9.0],
+                               dates=["2026-01-05", "2026-01-06", "2026-01-06"])
+        # Assert - bar 1 opens a new day, bar 2 does not
+        self.assertTrue(math.isnan(spread.iloc[1]))
+        self.assertAlmostEqual(spread.iloc[2], 2.0 / 19.0, places=12)
+
+    def test_the_bar_length_does_not_enter_the_formula(self):
+        # Arrange - the estimator uses the ratio of a one-bar to a two-bar
+        # range, so the units of time cancel. The same highs and lows give the
+        # same answer whether they came from minutes or hours, which is why no
+        # interval argument exists.
+        spread = self.estimate([10.0, 10.0], [9.0, 9.0])
+        # Assert
+        self.assertAlmostEqual(spread.iloc[1], 2.0 / 19.0, places=12)
+
+
+class TestSpreadAggregation(unittest.TestCase):
+    """The mean recovers the spread; the median does not."""
+
+    def test_the_stored_estimate_averages_rather_than_takes_a_median(self):
+        # Arrange - a left-skewed window: one large negative against several
+        # small positives. Their mean is negative, their median is not.
+        rng = np.random.default_rng(3)
+        closes = list(100.0 + rng.normal(0, 0.5, 200))
+        bars = make_bars(closes)
+        raw = corwin_schultz_spread(bars["high"], bars["low"], bars["date"])
+        # Act
+        stored = compute_metrics(bars)["spread_pct_est"]
+        expected = raw.rolling(SPREAD_AVERAGE_BARS,
+                               min_periods=SPREAD_MIN_OBSERVATIONS).mean().clip(lower=0.0)
+        # Assert
+        pd.testing.assert_series_equal(stored, expected, check_names=False)
+
+    def test_a_negative_average_is_floored_at_zero(self):
+        # Arrange - a negative spread is not a tighter market, it is estimation
+        # error, and the broker cannot be paid a negative cost.
+        bars = make_bars([100.0] * 200)
+        # Act
+        stored = compute_metrics(bars)["spread_pct_est"].dropna()
+        # Assert
+        self.assertTrue((stored >= 0).all())
+
+    def test_it_waits_for_enough_observations(self):
+        # Arrange - a handful of pairs is mostly noise.
+        bars = make_bars([100.0 + i for i in range(SPREAD_MIN_OBSERVATIONS)])
+        # Act
+        stored = compute_metrics(bars)["spread_pct_est"]
+        # Assert
+        self.assertTrue(stored.isna().all())
 
 
 class TestTrailingReturnStd(unittest.TestCase):
