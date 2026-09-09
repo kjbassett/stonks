@@ -11,6 +11,7 @@ from ezmt.hyperparameters import (
 from ezmt.model_tuner import ModelTuner
 from src.data_access.DataCompiler import (
     RISK_ADJUSTED_OFFSETS,
+    TARGET_RETURN,
     TARGET_TYPES,
 )
 from ezmt.organism import dna2str
@@ -381,7 +382,12 @@ def save_figure(folder, key, fig):
 
 def create_model_space(max_timestamp, min_timestamp):
     hyperparam_space = {
-        "batch_size": DiscreteOrdinal([64]),  # neural net batch size
+        # Everything from create/load_model onward forks after the data
+        # pipeline, so opening these costs no extra preprocessing -- the run
+        # is pop_size trainings whether they are open or pinned.
+        # Not below 64: validation noise is sqrt(2/(VAL_BATCHES*batch_size)),
+        # and 32 puts it at 1.1%, above the gaps early stopping judges.
+        "batch_size": DiscreteOrdinal([64, 128]),  # neural net batch size
         "embedding_model_name": DiscreteOrdinal(["all-MiniLM-L6-v2"]),  # sentence-transformer model for news
         # for price_change_offset...
         # when aggregation is minutes, seconds ahead of current row for calculating percent changes
@@ -448,16 +454,18 @@ def create_model_space(max_timestamp, min_timestamp):
         # These must stay a subset of RISK_ADJUSTED_OFFSETS: a risk-adjusted
         # target divides by the volatility of returns over the same number of
         # bars, and CompanyBarMetrics stores one column per supported offset.
+        # 1 is dropped: measured at a median of -0.006225 over ten organisms
+        # against +0.000222 at 7 and +0.000679 at 21. Rebalancing every bar pays
+        # the spread too often to survive it.
         "target_offset": DiscreteOrdinal(
-            list(RISK_ADJUSTED_OFFSETS)  # (1, 7, 21)
+            [7, 21]  # 1 loses money after costs
         ),
-        # The experiment this run exists for. "return" is the raw percentage
-        # move; "risk_adjusted" divides it by the company's own trailing
-        # volatility over the same horizon, so the model predicts a move in
-        # sigmas. Searched rather than pinned so the comparison happens on
-        # identical folds within one run -- at the cost of doubling the number
-        # of data pipelines, which is the largest single cost in this search.
-        "target_type": DiscreteNonOrdinal(list(TARGET_TYPES)),
+        # Pinned to the raw return. Searched once over 48 organisms and the
+        # two were a tie on medians (0.000329 against 0.000248) with the winner
+        # on "return", so the fork is no longer worth doubling the pipelines --
+        # that budget buys network and loss-shaping genes instead. Reopen by
+        # restoring list(TARGET_TYPES).
+        "target_type": DiscreteNonOrdinal([TARGET_RETURN]),
         "include_close_ratio": DiscreteOrdinal(
             [True]  # [True, False]
         ),  # include ratio of current close to past close
@@ -518,8 +526,11 @@ def create_model_space(max_timestamp, min_timestamp):
         # training ends, rather than across a fifth of one. Sized with margin
         # because epoch length moves with the data: 25,035 batches this run,
         # 23,989 the last.
+        # Not below 30: patience counts validation passes, so 30 x
+        # BATCHES_BEFORE_VALIDATION is the first value spanning a full epoch.
+        # Anything shorter and every organism stops inside epoch 1 again.
         "patience": DiscreteOrdinal(
-            [30]
+            [30, 45, 60]
         ),
         # PINNED-EARLY GENES (drop_near_zero) — see news_history_threshold.
         "max_drop_prob": DiscreteOrdinal(
@@ -531,10 +542,14 @@ def create_model_space(max_timestamp, min_timestamp):
         # 1.0 leaves the loss symmetric, matching the defaults in nn_model. Widen
         # these to re-enable the asymmetric quadrant weighting.
         "negative_pair_weight": DiscreteOrdinal(
-            [1.0]  # [0.1, 0.5, 1.0]
+            [0.5, 1.0]
         ),  # loss weight when both target and prediction are negative (0 = ignore magnitude)
+        # Opened deliberately. The last run's traded predictions were right
+        # 41.8% of the time against 47.8% across the whole validation set, so
+        # the selection layer is picking losers -- and this is the only gene
+        # that penalises exactly that: predicting up when the move is down.
         "false_positive_weight": DiscreteOrdinal(
-            [1.0]  # [1.0, 1.5, 2.0]
+            [1.0, 1.5, 2.0]
         ),  # loss weight when target is negative but prediction is positive (buying a loser)
         # --- Pre-trunk subnetworks (0 layers = passthrough) ---
         # Pinned with the rest of the network. The search already answered whether
@@ -562,7 +577,7 @@ def create_model_space(max_timestamp, min_timestamp):
         ),  # cap on mean-only warm-up epochs; 0 = today's single-phase training.
         # Warm-up ends adaptively (via warmup_patience) whenever MSE plateaus,
         # not necessarily after running this many epochs.
-        "warmup_patience": DiscreteOrdinal([12]),  # [3, 5, 8]
+        "warmup_patience": DiscreteOrdinal([8, 12, 20]),
         # --- Trading genes. All consumed by trading_policy, the last gene, so
         # every organism sharing a target_offset shares one trained model and
         # forks only here: one extra organism costs one extra backtest.
