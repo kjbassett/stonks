@@ -55,33 +55,43 @@ RUN_NAME = "wide_search_180d"
 _log = logging.getLogger("run_wide_search")
 
 
+async def launch() -> None:
+    """Run the search. Assumes dao_manager is already initialised.
+
+    Split from main so a caller that has other work to do first -- maintenance,
+    say -- can share one process and one connection.
+    """
+    await require_context(WINDOW_DAYS)
+    await run_genetic_algorithm(
+        run_name=RUN_NAME,
+        min_timestamp=-WINDOW_DAYS * 24 * 60 * 60,
+        max_timestamp=0,
+        log_states="false",
+        organisms_dir="H:/organisms",
+        save_organisms="best",
+        cleanup_temp=True,
+        pop_size=POP_SIZE,
+        generations=GENERATIONS,
+        notes=(
+            f"{WINDOW_DAYS}-day window, 70/10/20 train/test/validation. "
+            "SPREAD ESTIMATOR CORRECTED since run 15 (mean not median, "
+            "session-boundary pairs dropped), so costs are lower and scores "
+            "are not comparable to it -- compare the naive benchmark. "
+            "target_offset [7, 21]; 1 dropped for losing money after costs. "
+            "target_type pinned to raw return after the two tied. "
+            "Network, training-schedule and loss-shaping genes open: "
+            "batch_size, patience, warmup_patience, false_positive_weight, "
+            "negative_pair_weight, plus the subnet sizes. 8 data pipelines, "
+            "32 organisms, 2 generations."
+        ),
+    )
+
+
 async def main() -> None:
+    """Stand up the DAOs, run the search, and close cleanly."""
     await dao_manager.initialize()
     try:
-        await require_context(WINDOW_DAYS)
-        await run_genetic_algorithm(
-            run_name=RUN_NAME,
-            min_timestamp=-WINDOW_DAYS * 24 * 60 * 60,
-            max_timestamp=0,
-            log_states="false",
-            organisms_dir="H:/organisms",
-            save_organisms="best",
-            cleanup_temp=True,
-            pop_size=POP_SIZE,
-            generations=GENERATIONS,
-            notes=(
-                f"{WINDOW_DAYS}-day window, 70/10/20 train/test/validation. "
-                "SPREAD ESTIMATOR CORRECTED since run 15 (mean not median, "
-                "session-boundary pairs dropped), so costs are lower and scores "
-                "are not comparable to it -- compare the naive benchmark. "
-                "target_offset [7, 21]; 1 dropped for losing money after costs. "
-                "target_type pinned to raw return after the two tied. "
-                "Network, training-schedule and loss-shaping genes open: "
-                "batch_size, patience, warmup_patience, false_positive_weight, "
-                "negative_pair_weight, plus the subnet sizes. 8 data pipelines, "
-                "32 organisms, 2 generations."
-            ),
-        )
+        await launch()
     finally:
         await dao_manager.db.close()
 
