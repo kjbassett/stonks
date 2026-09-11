@@ -150,7 +150,14 @@ def check_loss_spikes(
     for key, history in [("train", train_loss_history), ("val", val_loss_history)]:
         if not history:
             continue
-        arr = np.array(history, dtype=float)
+        arr = np.asarray(history, dtype=float)
+        # val_loss_history stores (global_step, loss) pairs while
+        # train_loss_history stores bare losses. Take the loss either way: a
+        # 2-D array reaches pd.Series below and raises, which it only ever did
+        # once an organism trained past LOSS_SPIKE_ROLLING_WINDOW validations
+        # and so escaped the early return.
+        if arr.ndim == 2:
+            arr = arr[:, -1]
         if len(arr) <= LOSS_SPIKE_ROLLING_WINDOW:
             results[key] = _make_result(
                 "pass", 1.0, f"{key}: too few batches ({len(arr)}) to detect spikes"

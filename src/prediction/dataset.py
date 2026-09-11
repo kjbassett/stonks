@@ -177,6 +177,7 @@ async def create_datasets(
     test_data: Optional[pd.DataFrame] = None,
     test_split_frac: float = 0.5,
     use_weights: bool = False,
+    max_weight: float = 10.0,
 ) -> "list | Dataset":
     """Create PyTorch Dataset(s) from pre-processed DataFrames.
 
@@ -192,6 +193,7 @@ async def create_datasets(
         test_split_frac: Fraction of test_data to use as the test set (early stopping);
             the remainder becomes the validation set. Default 0.5 gives 50/50.
         use_weights: Apply inverse-density sample weights (training only).
+        max_weight: Cap on a single sample's weight.
 
     Returns:
         ``[train_dataset, test_dataset, validation_dataset]`` when test_data is given,
@@ -202,17 +204,29 @@ async def create_datasets(
         test_split = test_data.iloc[:n_test].reset_index(drop=True)
         validation_split = test_data.iloc[n_test:].reset_index(drop=True)
         return [
-            create_dataset(train_data, use_weights=True, embedding_lookup=embedding_lookup),
-            create_dataset(test_split, use_weights=False, embedding_lookup=embedding_lookup),
-            create_dataset(validation_split, use_weights=False, embedding_lookup=embedding_lookup),
+            # use_weights, not a hardcoded True: this ignored its own
+            # argument, so weighting was always on and the caller's setting did
+            # nothing. Test and validation stay unweighted either way -- a
+            # weighted validation loss would not be comparable across
+            # organisms that weight differently.
+            create_dataset(train_data, use_weights=use_weights,
+                           max_weight=max_weight,
+                           embedding_lookup=embedding_lookup),
+            create_dataset(test_split, use_weights=False,
+                           embedding_lookup=embedding_lookup),
+            create_dataset(validation_split, use_weights=False,
+                           embedding_lookup=embedding_lookup),
         ]
-    return create_dataset(train_data, use_weights=use_weights, embedding_lookup=embedding_lookup)
+    return create_dataset(train_data, use_weights=use_weights,
+                          max_weight=max_weight,
+                          embedding_lookup=embedding_lookup)
 
 
 def create_dataset(
     data: pd.DataFrame,
     use_weights: bool = False,
     embedding_lookup: Optional[Dict[str, np.ndarray]] = None,
+    max_weight: float = 10.0,
 ) -> Dataset:
     """Create the appropriate Dataset type based on whether embeddings are provided.
 
@@ -220,10 +234,12 @@ def create_dataset(
         data: Pre-processed DataFrame.
         use_weights: Apply inverse-density sample weights.
         embedding_lookup: If provided, creates a HybridDataset.
+        max_weight: Cap on a single sample's weight.
 
     Returns:
         HybridDataset when embedding_lookup is not None, else NumericalDataset.
     """
     if embedding_lookup is not None:
-        return HybridDataset(data, embedding_lookup, use_weights=use_weights)
-    return NumericalDataset(data, use_weights=use_weights)
+        return HybridDataset(data, embedding_lookup, use_weights=use_weights,
+                             max_weight=max_weight)
+    return NumericalDataset(data, use_weights=use_weights, max_weight=max_weight)

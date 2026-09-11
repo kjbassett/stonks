@@ -3,6 +3,10 @@
 import functools
 import unittest
 
+import torch.nn.functional as F
+from src.prediction.nn_model import asymmetric_nll_loss
+
+
 import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader, Dataset
@@ -244,3 +248,64 @@ class TestBuildMlp(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestBetaNllProtectsTheMean(unittest.TestCase):
+    """Gaussian NLL lets the variance head mute the mean.
+
+    The squared mean error is divided by the predicted variance, so inflating
+    variance on hard examples is cheaper than predicting them. Measured on a
+    32-organism run, 31 ended the NLL phase with a worse mean than the MSE
+    warm-up had already reached.
+    """
+
+    def mean_gradient(self, variance, beta):
+        """d(loss)/d(mu) for one sample at a given predicted variance."""
+        mu = torch.zeros(1, 1, requires_grad=True)
+        target = torch.full((1, 1), 2.0)
+        asymmetric_nll_loss(
+            mu, target, torch.full((1, 1), variance), beta=beta
+        ).sum().backward()
+        return float(mu.grad.item())
+
+    def test_plain_nll_lets_variance_shrink_the_mean_gradient(self):
+        # Arrange - this is the pathology, stated as a test.
+        tight = abs(self.mean_gradient(1.0, beta=0.0))
+        loose = abs(self.mean_gradient(9.0, beta=0.0))
+        # Assert - nine times the variance, a ninth of the gradient
+        self.assertAlmostEqual(loose, tight / 9.0, places=4)
+
+    def test_beta_one_makes_the_mean_gradient_independent_of_variance(self):
+        # Arrange - the point of beta-NLL: the mean trains as it would under
+        # MSE while the variance head still learns.
+        tight = self.mean_gradient(1.0, beta=1.0)
+        loose = self.mean_gradient(9.0, beta=1.0)
+        # Assert
+        self.assertAlmostEqual(tight, loose, places=4)
+
+    def test_beta_half_sits_between_the_two(self):
+        losses = [abs(self.mean_gradient(9.0, beta=b)) for b in (0.0, 0.5, 1.0)]
+        self.assertLess(losses[0], losses[1])
+        self.assertLess(losses[1], losses[2])
+
+    def test_beta_zero_is_the_untouched_loss(self):
+        # Arrange - the default must not silently reshape the objective.
+        mu = torch.zeros(2, 1)
+        target = torch.full((2, 1), 1.0)
+        var = torch.full((2, 1), 4.0)
+        plain = F.gaussian_nll_loss(mu, target, var, reduction="none")
+        # Act
+        same = asymmetric_nll_loss(mu, target, var, beta=0.0)
+        # Assert
+        torch.testing.assert_close(same, plain)
+
+    def test_the_variance_head_still_receives_a_gradient(self):
+        # Arrange - beta must not detach the variance out of the loss entirely,
+        # or the uncertainty head stops learning.
+        var = torch.full((1, 1), 4.0, requires_grad=True)
+        asymmetric_nll_loss(
+            torch.zeros(1, 1), torch.full((1, 1), 1.0), var, beta=1.0
+        ).sum().backward()
+        # Assert
+        self.assertIsNotNone(var.grad)
+        self.assertNotEqual(float(var.grad.item()), 0.0)

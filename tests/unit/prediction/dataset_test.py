@@ -11,6 +11,7 @@ from src.prediction.dataset import (
     NON_FEATURE_COLS,
     HybridDataset,
     NumericalDataset,
+    create_datasets,
 )
 from src.prediction.pipeline_components import (
     get_num_x_columns,
@@ -159,3 +160,53 @@ class TestEmbeddingLookupPersistence(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestSampleWeightsAreControllable(unittest.IsolatedAsyncioTestCase):
+    """create_datasets ignored its own use_weights for the training split.
+
+    It passed a hardcoded True, so weighting was always on and the caller's
+    setting did nothing -- including the model space's, which said False.
+    """
+
+    def frame(self, n=400):
+        rng = np.random.default_rng(0)
+        return pd.DataFrame({
+            "symbol": ["A"] * n, "timestamp": range(n), "close": [10.0] * n,
+            "target": rng.normal(0, 1, n), "feature": rng.normal(0, 1, n),
+        })
+
+    async def datasets(self, **kwargs):
+        frame = self.frame()
+        return await create_datasets(frame, test_data=frame, **kwargs)
+
+    async def test_weighting_off_leaves_every_weight_at_one(self):
+        # Arrange / Act
+        train, _test, _val = await self.datasets(use_weights=False)
+        # Assert
+        self.assertEqual(float(train.weights.max()), 1.0)
+
+    async def test_weighting_on_raises_the_rare_samples(self):
+        # Arrange - inverse density, so the sparse tails outweigh the middle.
+        train, _test, _val = await self.datasets(use_weights=True, max_weight=5.0)
+        # Assert
+        self.assertGreater(float(train.weights.max()), 1.0)
+
+    async def test_the_cap_is_respected(self):
+        train, _test, _val = await self.datasets(use_weights=True, max_weight=5.0)
+        self.assertLessEqual(float(train.weights.max()), 5.0)
+
+    async def test_a_higher_cap_admits_a_higher_weight(self):
+        # Arrange - proves the cap is the binding constraint, not a coincidence.
+        tight, _t, _v = await self.datasets(use_weights=True, max_weight=5.0)
+        loose, _t2, _v2 = await self.datasets(use_weights=True, max_weight=10.0)
+        # Assert
+        self.assertGreater(float(loose.weights.max()), float(tight.weights.max()))
+
+    async def test_validation_is_never_weighted(self):
+        # Arrange - a weighted validation loss would not be comparable across
+        # organisms that weight differently.
+        _train, test, validation = await self.datasets(use_weights=True, max_weight=10.0)
+        # Assert
+        self.assertEqual(float(test.weights.max()), 1.0)
+        self.assertEqual(float(validation.weights.max()), 1.0)

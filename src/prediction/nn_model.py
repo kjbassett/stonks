@@ -28,6 +28,7 @@ def asymmetric_nll_loss(
     var: torch.Tensor,
     negative_pair_weight: float = 1.0,
     false_positive_weight: float = 1.0,
+    beta: float = 0.0,
 ) -> torch.Tensor:
     """Gaussian NLL with asymmetric weighting based on prediction/target sign.
 
@@ -53,11 +54,25 @@ def asymmetric_nll_loss(
             negative. 1.0 disables this quadrant's reweighting.
         false_positive_weight: Loss weight when target is negative but prediction
             is positive. 1.0 disables this quadrant's reweighting.
+        beta: Scales each sample's loss by its own detached variance, which
+            decides how much the variance head is allowed to mute the mean.
+            Gaussian NLL divides the squared mean error by the variance, so a
+            model can cut its loss by predicting a large variance on hard
+            examples instead of predicting them better -- and the mean stops
+            improving there. Measured on a 32-organism run, 31 ended the NLL
+            phase with a worse mean than the MSE warm-up had already reached.
+            0 is plain NLL. 1 cancels the division entirely, so the mean sees
+            the same gradient it would under MSE while the variance head still
+            trains (beta-NLL, Seitzer et al. 2022).
 
     Returns:
         Per-sample loss tensor of shape (N, 1).
     """
     loss = F.gaussian_nll_loss(mu, target, var, reduction="none")
+    if beta:
+        # Detached: this reweights the gradient the mean receives, and must not
+        # become a path for the variance head to shrink its own loss.
+        loss = loss * var.detach() ** beta
     neg_target = target < 0
     false_positive_mask = neg_target & (mu >= 0)
     negative_pair_mask = neg_target & (mu < 0)
@@ -672,6 +687,7 @@ async def train_model(
     pause_check: Optional[Callable] = None,
     warmup_max_epochs: int = 0,
     warmup_patience: int = 10,
+    nll_beta: float = 0.0,
 ) -> tuple:
     """Train ``model`` and return the best checkpoint.
 
@@ -704,6 +720,9 @@ async def train_model(
             inflating predicted variance instead of improving the mean —
             described in this project's todo.txt as the standard fix.
         warmup_patience: Early-stopping patience for the warm-up phase.
+        nll_beta: How much the variance head may mute the mean. 0 is plain NLL;
+            1 gives the mean the gradient it would get under MSE. See
+            asymmetric_nll_loss.
 
     Returns:
         8-tuple: (model_state_dict, optimizer_state_dict, epoch, smoothed_val_loss,
@@ -720,6 +739,7 @@ async def train_model(
         asymmetric_nll_loss,
         negative_pair_weight=negative_pair_weight,
         false_positive_weight=false_positive_weight,
+        beta=nll_beta,
     )
     mse_loss_fn = functools.partial(
         asymmetric_mse_loss,

@@ -578,6 +578,19 @@ def create_model_space(max_timestamp, min_timestamp):
         # Warm-up ends adaptively (via warmup_patience) whenever MSE plateaus,
         # not necessarily after running this many epochs.
         "warmup_patience": DiscreteOrdinal([8, 12, 20]),
+        # How much the variance head may mute the mean. Gaussian NLL divides the
+        # squared mean error by the predicted variance, so inflating it on hard
+        # examples is cheaper than predicting them -- and 31 of 32 organisms in
+        # the last run ended the NLL phase with a worse mean than the MSE
+        # warm-up had already reached. 0 is that behaviour; 1 cancels the
+        # division so the mean trains as it would under MSE while the variance
+        # head still learns.
+        "nll_beta": DiscreteOrdinal([0.0, 0.5, 1.0]),
+        # Inverse-density sample weights: upweight the rare large moves, which
+        # are the only ones the strategy ever acts on. Implemented all along in
+        # _build_targets_and_weights and never once switched on.
+        "use_weights": DiscreteOrdinal([False, True]),
+        "max_sample_weight": DiscreteOrdinal([5.0, 10.0]),
         # --- Trading genes. All consumed by trading_policy, the last gene, so
         # every organism sharing a target_offset shares one trained model and
         # forks only here: one extra organism costs one extra backtest.
@@ -856,7 +869,10 @@ def create_model_space(max_timestamp, min_timestamp):
             "inference": {
                 "func": create_datasets,
                 "args": ["structured_data", "embedding_lookup"],
-                "kwargs": {"use_weights": False},
+                "kwargs": {
+                    "use_weights": "use_weights",
+                    "max_weight": "max_sample_weight",
+                },
                 "outputs": ["inference_dataset"],
             },
         },
@@ -956,6 +972,7 @@ def create_model_space(max_timestamp, min_timestamp):
                     "false_positive_weight": "false_positive_weight",
                     "warmup_max_epochs": "warmup_max_epochs",
                     "warmup_patience": "warmup_patience",
+                    "nll_beta": "nll_beta",
                 },
                 "outputs": [
                     "model_state_dict",

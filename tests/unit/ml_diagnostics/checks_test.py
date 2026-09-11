@@ -357,3 +357,49 @@ class TestComputeClassificationMetrics(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestLossSpikesAcceptsPairedHistories(unittest.TestCase):
+    """val_loss_history stores (step, loss); train_loss_history stores losses.
+
+    A guard returns early below LOSS_SPIKE_ROLLING_WINDOW entries, so the
+    mismatch stayed hidden until an organism trained past 100 validations and
+    the 2-D array reached pd.Series. That killed a run 21 hours in.
+    """
+
+    def paired(self, n, loss=0.5):
+        return [(i * 1000, loss) for i in range(n)]
+
+    def flat(self, n, loss=0.5):
+        return [loss] * n
+
+    def test_a_long_paired_history_is_accepted(self):
+        # Arrange - 152 entries is what crashed the run.
+        result = check_loss_spikes(self.flat(152), self.paired(152))
+        # Assert
+        self.assertIn("val", result)
+
+    def test_the_loss_is_read_not_the_step(self):
+        # Arrange - steps climb into the thousands, so reading them as losses
+        # would report an enormous spike ratio.
+        result = check_loss_spikes(self.flat(152), self.paired(152))
+        # Assert - a flat loss has no spike
+        self.assertEqual(result["val"]["status"], "pass")
+
+    def test_a_spike_in_a_paired_history_is_still_caught(self):
+        # Arrange - the fix must not blind the check.
+        history = self.paired(152)
+        history[-1] = (152000, 500.0)
+        # Act
+        result = check_loss_spikes(self.flat(152), history)
+        # Assert
+        self.assertEqual(result["val"]["status"], "fail")
+
+    def test_a_short_paired_history_still_returns_early(self):
+        # Arrange - below the window there are too few points to judge.
+        result = check_loss_spikes(self.flat(10), self.paired(10))
+        self.assertIn("too few", result["val"]["message"])
+
+    def test_an_empty_history_is_skipped(self):
+        result = check_loss_spikes([], [])
+        self.assertEqual(result, {})
