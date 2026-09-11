@@ -185,6 +185,51 @@ def check_loss_spikes(
     return results
 
 
+# Timestamps holding fewer than this cannot be ranked against anything.
+MIN_SYMBOLS_PER_BAR: int = 2
+
+
+def compute_within_bar_rank_correlation(predictions: pd.DataFrame) -> float:
+    """Mean Spearman correlation between prediction and target, within each bar.
+
+    This is what the strategy consumes: it ranks symbols against each other at a
+    single timestamp and buys the top slice. Absolute accuracy is irrelevant to
+    that decision, and a model can hold a good NLL while ranking at chance.
+
+    Args:
+        predictions: DataFrame with 'timestamp', 'prediction' and 'target'.
+
+    Returns:
+        Mean per-bar Spearman correlation, or 0.0 when no bar has enough
+        symbols to rank.
+    """
+    needed = {"timestamp", "prediction", "target"}
+    if not needed.issubset(predictions.columns):
+        return 0.0
+    frame = predictions[list(needed)].dropna()
+    sizes = frame.groupby("timestamp")["prediction"].transform("size")
+    frame = frame[sizes >= MIN_SYMBOLS_PER_BAR]
+    if frame.empty:
+        return 0.0
+    # Ranked within the bar first, so the per-bar correlation is a cheap
+    # Pearson on ranks rather than a scipy call per group.
+    ranked = frame.assign(
+        prediction=frame.groupby("timestamp")["prediction"].rank(),
+        target=frame.groupby("timestamp")["target"].rank(),
+    )
+    centred = ranked.groupby("timestamp")[["prediction", "target"]].transform(
+        lambda column: column - column.mean())
+    covariance = (centred["prediction"] * centred["target"]).groupby(
+        ranked["timestamp"]).sum()
+    spread = (
+        centred["prediction"].pow(2).groupby(ranked["timestamp"]).sum()
+        * centred["target"].pow(2).groupby(ranked["timestamp"]).sum()
+    ).pow(0.5)
+    # A bar where either side is constant has zero spread and no correlation.
+    per_bar = (covariance / spread.replace(0.0, np.nan)).dropna()
+    return float(per_bar.mean()) if not per_bar.empty else 0.0
+
+
 def compute_classification_metrics(predictions: pd.DataFrame) -> dict:
     """Compute binary classification metrics treating prediction > 0 as positive.
 

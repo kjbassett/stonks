@@ -4,7 +4,12 @@ import functools
 import unittest
 
 import torch.nn.functional as F
-from src.prediction.nn_model import asymmetric_nll_loss
+from src.prediction.nn_model import (
+    SELECT_ON_RANK_CORRELATION,
+    SELECT_ON_VALIDATION_LOSS,
+    asymmetric_nll_loss,
+    selection_value,
+)
 
 
 import torch
@@ -129,7 +134,7 @@ class TestRunValidation(unittest.IsolatedAsyncioTestCase):
         )
 
         # Act
-        val_loss, predictions = await _run_validation(
+        val_loss, predictions, _rank_correlation = await _run_validation(
             model, loader, loss_fn, torch.device("cpu"), desc="test"
         )
 
@@ -309,3 +314,37 @@ class TestBetaNllProtectsTheMean(unittest.TestCase):
         # Assert
         self.assertIsNotNone(var.grad)
         self.assertNotEqual(float(var.grad.item()), 0.0)
+
+
+class TestSelectionValue(unittest.TestCase):
+    """beta repairs the gradient; this decides which checkpoint is kept.
+
+    With NLL selection a repaired mean is never chosen, which is why beta alone
+    showed no effect across 25 organisms.
+    """
+
+    def test_loss_selection_returns_the_loss_unchanged(self):
+        self.assertEqual(
+            selection_value(0.42, 0.03, SELECT_ON_VALIDATION_LOSS), 0.42)
+
+    def test_rank_selection_negates_so_lower_is_better(self):
+        # Arrange - the loop keeps the lowest value it has seen, and a higher
+        # correlation is better, so the sign has to flip.
+        self.assertEqual(
+            selection_value(0.42, 0.03, SELECT_ON_RANK_CORRELATION), -0.03)
+
+    def test_a_better_ranking_sorts_below_a_worse_one(self):
+        better = selection_value(9.9, 0.05, SELECT_ON_RANK_CORRELATION)
+        worse = selection_value(0.1, 0.01, SELECT_ON_RANK_CORRELATION)
+        self.assertLess(better, worse)
+
+    def test_rank_selection_ignores_the_loss_entirely(self):
+        # Arrange - the whole point: a good NLL must not win on its own.
+        self.assertEqual(
+            selection_value(0.01, 0.02, SELECT_ON_RANK_CORRELATION),
+            selection_value(99.0, 0.02, SELECT_ON_RANK_CORRELATION))
+
+    def test_an_unknown_metric_is_rejected(self):
+        # Arrange - invalid input: silently defaulting would hide a typo'd gene.
+        with self.assertRaises(ValueError):
+            selection_value(0.4, 0.0, "spearman")

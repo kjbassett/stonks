@@ -15,6 +15,7 @@ from src.ml_diagnostics.checks import (
     _check_outlier_fraction,
     _check_post_scale_range,
     compute_classification_metrics,
+    compute_within_bar_rank_correlation,
     check_features,
     check_loss_spikes,
     run_data_quality_checks,
@@ -403,3 +404,70 @@ class TestLossSpikesAcceptsPairedHistories(unittest.TestCase):
     def test_an_empty_history_is_skipped(self):
         result = check_loss_spikes([], [])
         self.assertEqual(result, {})
+
+
+class TestWithinBarRankCorrelation(unittest.TestCase):
+    """What the strategy consumes: the ordering of symbols inside one bar."""
+
+    def frame(self, prediction, target, timestamps=None, n_bars=50, n_symbols=8):
+        if timestamps is None:
+            timestamps = np.repeat(np.arange(n_bars), n_symbols)
+        return pd.DataFrame({"timestamp": timestamps, "prediction": prediction,
+                             "target": target})
+
+    def random_target(self, n, seed=0):
+        return np.random.default_rng(seed).normal(0, 1, n)
+
+    def test_a_perfect_ranking_scores_one(self):
+        # Arrange
+        target = self.random_target(400)
+        # Act / Assert
+        self.assertAlmostEqual(
+            compute_within_bar_rank_correlation(self.frame(target, target)), 1.0)
+
+    def test_an_inverted_ranking_scores_minus_one(self):
+        target = self.random_target(400)
+        self.assertAlmostEqual(
+            compute_within_bar_rank_correlation(self.frame(-target, target)), -1.0)
+
+    def test_a_random_ranking_scores_near_zero(self):
+        target = self.random_target(4000)
+        noise = self.random_target(4000, seed=1)
+        result = compute_within_bar_rank_correlation(
+            self.frame(noise, target, n_bars=500))
+        self.assertLess(abs(result), 0.1)
+
+    def test_a_constant_prediction_scores_zero(self):
+        # Arrange - the failure mode this metric exists to expose: a model that
+        # predicts the same thing for everything ranks nothing.
+        target = self.random_target(400)
+        result = compute_within_bar_rank_correlation(
+            self.frame(np.zeros(400), target))
+        # Assert
+        self.assertEqual(result, 0.0)
+
+    def test_ordering_is_judged_within_a_bar_not_across_bars(self):
+        # Arrange - two bars, each ranked perfectly internally, but with
+        # opposite levels. A global correlation would be dragged down; a
+        # within-bar one should not be.
+        frame = pd.DataFrame({
+            "timestamp": [1, 1, 1, 2, 2, 2],
+            "prediction": [1.0, 2.0, 3.0, 1.0, 2.0, 3.0],
+            "target": [10.0, 20.0, 30.0, -30.0, -20.0, -10.0],
+        })
+        # Assert
+        self.assertAlmostEqual(compute_within_bar_rank_correlation(frame), 1.0)
+
+    def test_a_bar_with_one_symbol_is_skipped(self):
+        # Arrange - nothing to rank against.
+        frame = pd.DataFrame({"timestamp": [1], "prediction": [1.0], "target": [2.0]})
+        self.assertEqual(compute_within_bar_rank_correlation(frame), 0.0)
+
+    def test_missing_columns_yield_zero(self):
+        # Arrange - invalid input: live predictions have no target.
+        frame = pd.DataFrame({"timestamp": [1, 1], "prediction": [1.0, 2.0]})
+        self.assertEqual(compute_within_bar_rank_correlation(frame), 0.0)
+
+    def test_an_empty_frame_yields_zero(self):
+        self.assertEqual(compute_within_bar_rank_correlation(
+            pd.DataFrame(columns=["timestamp", "prediction", "target"])), 0.0)

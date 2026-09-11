@@ -16,7 +16,10 @@ import torch.nn.functional as F
 from torch.utils.data import DataLoader
 from tqdm import tqdm
 
-from src.ml_diagnostics.checks import compute_classification_metrics
+from src.ml_diagnostics.checks import (
+    compute_classification_metrics,
+    compute_within_bar_rank_correlation,
+)
 
 # Max L2 norm for gradient clipping during training.
 MAX_GRAD_NORM = 1.0
@@ -367,7 +370,7 @@ async def _run_validation(
     val_batches: int | None = None,
     pause_check: Optional[Callable] = None,
     loss_label: str = "NLL",
-) -> tuple[float, pd.DataFrame]:
+) -> tuple[float, pd.DataFrame, float]:
     """Run a validation pass over exactly val_batches batches (or all if None).
 
     Args:
@@ -383,7 +386,7 @@ async def _run_validation(
             (e.g. "MSE(warmup)" during a mean-only warm-up phase, "NLL" otherwise).
 
     Returns:
-        Tuple of (val_loss, predictions_df).
+        Tuple of (val_loss, predictions_df, within-bar rank correlation).
     """
     model.eval()
     val_loss = 0.0
@@ -431,18 +434,55 @@ async def _run_validation(
     var_max = float(np.max(predictions["variance"]))
     optimal_var = mse / var_mean
     m = compute_classification_metrics(predictions)
+    rank_correlation = compute_within_bar_rank_correlation(predictions)
     _log.info(
-        "%s=%.4f | MSE=%.4f | optimality=%.4f (ideal≈1) | "
+        "%s=%.4f | MSE=%.4f | rank_corr=%+.4f | optimality=%.4f (ideal≈1) | "
         "var: mean=%.4e p90=%.4e max=%.4e | "
         "TP=%.1f%% FP=%.1f%% TN=%.1f%% FN=%.1f%% | "
         "precision=%.1f%% recall=%.1f%% accuracy=%.1f%% F1=%.3f",
-        loss_label, val_loss, mse, optimal_var,
+        loss_label, val_loss, mse, rank_correlation, optimal_var,
         var_mean, var_p90, var_max,
         m["true_positive_pct"] * 100, m["false_positive_pct"] * 100,
         m["true_negative_pct"] * 100, m["false_negative_pct"] * 100,
         m["precision"] * 100, m["recall"] * 100, m["accuracy"] * 100, m["f1_score"],
     )
-    return val_loss, predictions
+    return val_loss, predictions, rank_correlation
+
+
+# Which validation number decides the kept checkpoint. Gaussian NLL rewards a
+# calibrated variance as much as an accurate mean, so a model predicting roughly
+# zero with honest uncertainty scores well on it: 31 of 32 organisms ended the
+# NLL phase with a worse mean than their MSE warm-up while their NLL improved.
+# The rank correlation is what the strategy consumes -- it ranks symbols inside
+# one bar and buys the top slice.
+SELECT_ON_VALIDATION_LOSS = "validation_loss"
+SELECT_ON_RANK_CORRELATION = "rank_correlation"
+EARLY_STOPPING_METRICS = (SELECT_ON_VALIDATION_LOSS, SELECT_ON_RANK_CORRELATION)
+
+
+def selection_value(
+    val_loss: float, rank_correlation: float, early_stopping_metric: str
+) -> float:
+    """Return the number to minimise for checkpoint selection.
+
+    Args:
+        val_loss: Validation loss for this pass.
+        rank_correlation: Within-bar rank correlation for this pass.
+        early_stopping_metric: One of EARLY_STOPPING_METRICS.
+
+    Returns:
+        A value where lower is better, so one comparison serves both.
+
+    Raises:
+        ValueError: On an unknown metric.
+    """
+    if early_stopping_metric == SELECT_ON_VALIDATION_LOSS:
+        return val_loss
+    if early_stopping_metric == SELECT_ON_RANK_CORRELATION:
+        # Negated: the loop keeps the lowest value it has seen.
+        return -rank_correlation
+    raise ValueError(
+        f"early_stopping_metric must be one of {EARLY_STOPPING_METRICS}")
 
 
 # --- Training loop for numerical-only model ---
@@ -460,6 +500,7 @@ async def train_numerical_model(
     val_smoothing_window: int = 3,
     pause_check: Optional[Callable] = None,
     loss_label: str = "NLL",
+    early_stopping_metric: str = SELECT_ON_VALIDATION_LOSS,
 ):
     # Validate once per epoch by default; caller can override to a fixed interval.
     if batches_before_validation is None:
@@ -518,14 +559,15 @@ async def train_numerical_model(
             if global_step % batches_before_validation != 0:
                 continue
 
-            val_loss, predictions = await _run_validation(
+            val_loss, predictions, rank_correlation = await _run_validation(
                 model, test_loader, loss_fn, device, desc=f"Epoch {epoch+1} [val]",
                 val_batches=val_batches, pause_check=pause_check, loss_label=loss_label,
             )
             val_loss_history.append((global_step, val_loss))
 
             # --- Trailing-average best-model selection ---
-            val_loss_window.append(val_loss)
+            val_loss_window.append(
+                selection_value(val_loss, rank_correlation, early_stopping_metric))
             smoothed = sum(val_loss_window) / len(val_loss_window)
             if smoothed < best_smoothed_loss:
                 best_smoothed_loss = smoothed
@@ -556,7 +598,7 @@ async def train_numerical_model(
     # If validation never fired, do a final pass now so we always return a valid checkpoint.
     if best_state_dict is None:
         _log.info("Validation never fired — running final validation pass.")
-        val_loss, predictions = await _run_validation(
+        val_loss, predictions, _rank_correlation = await _run_validation(
             model, test_loader, loss_fn, device, desc="final val", val_batches=val_batches,
             pause_check=pause_check, loss_label=loss_label,
         )
@@ -685,6 +727,7 @@ async def train_model(
     val_batches: int | None = None,
     val_smoothing_window: int = 3,
     pause_check: Optional[Callable] = None,
+    early_stopping_metric: str = SELECT_ON_VALIDATION_LOSS,
     warmup_max_epochs: int = 0,
     warmup_patience: int = 10,
     nll_beta: float = 0.0,
@@ -720,6 +763,8 @@ async def train_model(
             inflating predicted variance instead of improving the mean —
             described in this project's todo.txt as the standard fix.
         warmup_patience: Early-stopping patience for the warm-up phase.
+        early_stopping_metric: Which validation number decides the kept
+            checkpoint. See EARLY_STOPPING_METRICS.
         nll_beta: How much the variance head may mute the mean. 0 is plain NLL;
             1 gives the mean the gradient it would get under MSE. See
             asymmetric_nll_loss.
@@ -765,7 +810,7 @@ async def train_model(
             model, train_loader, test_loader, device, warmup_max_epochs, optimizer, mse_loss_fn,
             batches_before_validation, patience=warmup_patience, val_batches=val_batches,
             val_smoothing_window=val_smoothing_window, pause_check=pause_check,
-            loss_label="MSE(warmup)",
+            loss_label="MSE(warmup)", early_stopping_metric=early_stopping_metric,
         )
         warmup_mse = warmup_result[3]  # best_smoothed_loss
         for p in model.variance_head.parameters():
@@ -775,6 +820,7 @@ async def train_model(
         model, train_loader, test_loader, device, epochs, optimizer, nll_loss_fn,
         batches_before_validation, patience=patience, val_batches=val_batches,
         val_smoothing_window=val_smoothing_window, pause_check=pause_check,
+        early_stopping_metric=early_stopping_metric,
         loss_label="NLL",
     )
     return (*final_result, warmup_mse)

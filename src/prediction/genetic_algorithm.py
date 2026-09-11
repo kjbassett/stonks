@@ -22,7 +22,13 @@ _log = logging.getLogger("prediction.genetic_algorithm")
 from stonks.src.plot import plot_equity_curves, plot_training
 from src.data_access.dao_manager import dao_manager
 from src.prediction.dataset import NON_FEATURE_COLS, create_datasets
-from src.prediction.nn_model import create_model, train_model, load_model, infer
+from src.prediction.nn_model import (
+    EARLY_STOPPING_METRICS,
+    create_model,
+    infer,
+    load_model,
+    train_model,
+)
 from src.ml_diagnostics.checks import run_data_quality_checks
 from src.prediction.pipeline_components import (
     clip_values,
@@ -586,6 +592,11 @@ def create_model_space(max_timestamp, min_timestamp):
         # division so the mean trains as it would under MSE while the variance
         # head still learns.
         "nll_beta": DiscreteOrdinal([0.0, 0.5, 1.0]),
+        # Which validation number picks the checkpoint. nll_beta stops the NLL
+        # phase wrecking the mean, but the kept model is still whichever scored
+        # best on the selection metric -- so with NLL selection a repaired mean
+        # never gets chosen. The two only work together.
+        "early_stopping_metric": DiscreteNonOrdinal(list(EARLY_STOPPING_METRICS)),
         # Inverse-density sample weights: upweight the rare large moves, which
         # are the only ones the strategy ever acts on. Implemented all along in
         # _build_targets_and_weights and never once switched on.
@@ -973,6 +984,7 @@ def create_model_space(max_timestamp, min_timestamp):
                     "warmup_max_epochs": "warmup_max_epochs",
                     "warmup_patience": "warmup_patience",
                     "nll_beta": "nll_beta",
+                    "early_stopping_metric": "early_stopping_metric",
                 },
                 "outputs": [
                     "model_state_dict",
