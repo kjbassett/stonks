@@ -81,8 +81,13 @@ async def launch() -> None:
             "target_type pinned to raw return after the two tied. "
             "Network, training-schedule and loss-shaping genes open: "
             "batch_size, patience, warmup_patience, false_positive_weight, "
-            "negative_pair_weight, plus the subnet sizes. 8 data pipelines, "
-            "32 organisms, 2 generations."
+            "negative_pair_weight, plus the subnet sizes. "
+            "NEW: nll_beta [0, 0.5, 1] controls how far the variance head may "
+            "mute the mean -- 31 of 32 organisms in run 15 ended the NLL phase "
+            "with a worse mean than their MSE warm-up. use_weights and "
+            "max_sample_weight are genes for the first time; create_datasets "
+            "had been ignoring the setting and weighting always. "
+            "8 data pipelines, 32 organisms, 2 generations."
         ),
     )
 
