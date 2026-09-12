@@ -186,7 +186,8 @@ def check_loss_spikes(
 
 
 # Timestamps holding fewer than this cannot be ranked against anything.
-MIN_SYMBOLS_PER_BAR: int = 2
+MIN_SYMBOLS_PER_BAR: int = 10
+SECONDS_PER_BAR: int = 3600
 
 
 def compute_within_bar_rank_correlation(predictions: pd.DataFrame) -> float:
@@ -207,6 +208,11 @@ def compute_within_bar_rank_correlation(predictions: pd.DataFrame) -> float:
     if not needed.issubset(predictions.columns):
         return 0.0
     frame = predictions[list(needed)].dropna()
+    # A bar's timestamp is its last trade, so liquid symbols land on :59 and
+    # quiet ones wherever they last printed. Snap to the hour they belong to,
+    # or the same hour splits into hundreds of groups too small to rank.
+    frame = frame.assign(
+        timestamp=(frame["timestamp"] - 1) // SECONDS_PER_BAR)
     sizes = frame.groupby("timestamp")["prediction"].transform("size")
     frame = frame[sizes >= MIN_SYMBOLS_PER_BAR]
     if frame.empty:

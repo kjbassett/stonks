@@ -16,6 +16,7 @@ from src.ml_diagnostics.checks import (
     _check_post_scale_range,
     compute_classification_metrics,
     compute_within_bar_rank_correlation,
+    MIN_SYMBOLS_PER_BAR,
     check_features,
     check_loss_spikes,
     run_data_quality_checks,
@@ -409,9 +410,10 @@ class TestLossSpikesAcceptsPairedHistories(unittest.TestCase):
 class TestWithinBarRankCorrelation(unittest.TestCase):
     """What the strategy consumes: the ordering of symbols inside one bar."""
 
-    def frame(self, prediction, target, timestamps=None, n_bars=50, n_symbols=8):
+    def frame(self, prediction, target, timestamps=None, n_bars=25, n_symbols=16):
         if timestamps is None:
-            timestamps = np.repeat(np.arange(n_bars), n_symbols)
+            # Real bars end on the hour, and the metric groups by the hour.
+            timestamps = np.repeat(np.arange(1, n_bars + 1) * 3600, n_symbols)
         return pd.DataFrame({"timestamp": timestamps, "prediction": prediction,
                              "target": target})
 
@@ -434,7 +436,7 @@ class TestWithinBarRankCorrelation(unittest.TestCase):
         target = self.random_target(4000)
         noise = self.random_target(4000, seed=1)
         result = compute_within_bar_rank_correlation(
-            self.frame(noise, target, n_bars=500))
+            self.frame(noise, target, n_bars=250))
         self.assertLess(abs(result), 0.1)
 
     def test_a_constant_prediction_scores_zero(self):
@@ -451,17 +453,33 @@ class TestWithinBarRankCorrelation(unittest.TestCase):
         # opposite levels. A global correlation would be dragged down; a
         # within-bar one should not be.
         frame = pd.DataFrame({
-            "timestamp": [1, 1, 1, 2, 2, 2],
-            "prediction": [1.0, 2.0, 3.0, 1.0, 2.0, 3.0],
-            "target": [10.0, 20.0, 30.0, -30.0, -20.0, -10.0],
+            "timestamp": [3600] * 12 + [7200] * 12,
+            "prediction": list(range(12)) * 2,
+            "target": list(range(10, 22)) + list(range(-30, -18)),
         })
         # Assert
         self.assertAlmostEqual(compute_within_bar_rank_correlation(frame), 1.0)
 
-    def test_a_bar_with_one_symbol_is_skipped(self):
-        # Arrange - nothing to rank against.
-        frame = pd.DataFrame({"timestamp": [1], "prediction": [1.0], "target": [2.0]})
+    def test_a_bar_with_too_few_symbols_is_skipped(self):
+        # Arrange - a handful of symbols rank against each other by luck.
+        few = MIN_SYMBOLS_PER_BAR - 1
+        frame = pd.DataFrame({"timestamp": [3600] * few,
+                              "prediction": np.arange(few, dtype=float),
+                              "target": np.arange(few, dtype=float)})
         self.assertEqual(compute_within_bar_rank_correlation(frame), 0.0)
+
+    def test_symbols_in_one_hour_are_ranked_together(self):
+        # Arrange - the bug this guards: a bar is stamped with its last trade,
+        # so the same hour arrives as many timestamps. Ranked apart, these two
+        # halves each score +1; ranked together, they score -1.
+        symbols = MIN_SYMBOLS_PER_BAR
+        frame = pd.DataFrame({
+            "timestamp": [3540] * symbols + [3500] * symbols,
+            "prediction": list(range(symbols)) + list(range(symbols, 2 * symbols)),
+            "target": list(range(symbols, 0, -1)) + list(range(0, -symbols, -1)),
+        })
+        # Assert
+        self.assertAlmostEqual(compute_within_bar_rank_correlation(frame), -1.0)
 
     def test_missing_columns_yield_zero(self):
         # Arrange - invalid input: live predictions have no target.
