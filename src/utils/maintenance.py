@@ -9,6 +9,8 @@ from src.data_access.dao_manager import dao_manager
 from src.utils.market_calendar import earliest_market_time
 from webrock.decorator import plugin
 
+from src.utils.pause import is_stop_requested, wait_while_paused
+
 _log = logging.getLogger("utils.maintenance")
 
 DEFAULT_BACKUP_PATH = "H:/databases"
@@ -72,6 +74,7 @@ def _ordered_steps(backup_path: str) -> List[Tuple[str, Callable[[], Awaitable]]
     from src.data_sources.market import fill_missing as fill_missing_trading_data
     from src.data_sources.news import fill_missing as fill_missing_news
     from src.data_sources.news_embeddings import compute_news_embeddings
+    from src.data_sources.watchlist import compute_watchlist
     from src.utils.market_calendar import update_market_calendar
 
     return [
@@ -87,6 +90,9 @@ def _ordered_steps(backup_path: str) -> List[Tuple[str, Callable[[], Awaitable]]
         ("news embeddings", compute_news_embeddings),
         # Reads TradingData; the two derived tables below read its output.
         ("hourly aggregations", update_hourly_aggregations),
+        # Reads the aggregations, and decides both what gets streamed and what
+        # the model trains on, so it has to be rebuilt before either.
+        ("watchlist", compute_watchlist),
         ("industry performance", update_industry_performance),
         ("company bar metrics", update_company_bar_metrics),
         ("analyze", analyze_db),
@@ -111,6 +117,11 @@ async def run_maintenance(backup_path: str = DEFAULT_BACKUP_PATH) -> Dict[str, s
     """
     results: Dict[str, str] = {}
     for label, step in _ordered_steps(backup_path):
+        await wait_while_paused()
+        if is_stop_requested():
+            _log.warning("Stop requested; skipping the remaining steps.")
+            results[label] = "skipped: stop requested"
+            break
         started = time.monotonic()
         try:
             await step()

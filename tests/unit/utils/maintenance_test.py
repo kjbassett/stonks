@@ -166,3 +166,51 @@ class TestPluginWrapper(unittest.IsolatedAsyncioTestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestMaintenanceRespondsToStop(unittest.IsolatedAsyncioTestCase):
+    """Maintenance holds the machine for hours; it has to be interruptible."""
+
+    def steps(self, calls):
+        async def record(label):
+            calls.append(label)
+        return [("first", lambda: record("first")),
+                ("second", lambda: record("second"))]
+
+    async def run_with(self, is_stopped, calls):
+        with patch("src.utils.maintenance._ordered_steps",
+                   return_value=self.steps(calls)), \
+             patch("src.utils.maintenance.wait_while_paused", AsyncMock()), \
+             patch("src.utils.maintenance.is_stop_requested",
+                   side_effect=is_stopped):
+            return await run_maintenance()
+
+    async def test_every_step_runs_when_nothing_is_asked_for(self):
+        # Arrange
+        calls = []
+        # Act
+        await self.run_with(lambda: False, calls)
+        # Assert
+        self.assertEqual(calls, ["first", "second"])
+
+    async def test_a_stop_leaves_the_remaining_steps_alone(self):
+        # Arrange - asked for after the first step has already run.
+        calls = []
+        answers = iter([False, True])
+        # Act
+        results = await self.run_with(lambda: next(answers), calls)
+        # Assert
+        self.assertEqual(calls, ["first"])
+        self.assertEqual(results["second"], "skipped: stop requested")
+
+    async def test_it_waits_at_every_step_boundary(self):
+        # Arrange - edge case: the pause is checked before each step, not once.
+        waited = AsyncMock()
+        with patch("src.utils.maintenance._ordered_steps",
+                   return_value=self.steps([])), \
+             patch("src.utils.maintenance.wait_while_paused", waited), \
+             patch("src.utils.maintenance.is_stop_requested",
+                   return_value=False):
+            await run_maintenance()
+        # Assert
+        self.assertEqual(waited.await_count, 2)

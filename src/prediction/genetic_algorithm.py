@@ -30,6 +30,7 @@ from src.prediction.nn_model import (
     train_model,
 )
 from src.ml_diagnostics.checks import run_data_quality_checks
+from src.utils.pause import wait_while_paused
 from src.prediction.pipeline_components import (
     clip_values,
     drop_near_zero,
@@ -997,6 +998,9 @@ def create_model_space(max_timestamp, min_timestamp):
                     "warmup_patience": "warmup_patience",
                     "nll_beta": "nll_beta",
                     "early_stopping_metric": "early_stopping_metric",
+                    # Without this the run holds the GPU for hours with no way
+                    # to yield: webrock's pause is inert outside its server.
+                    "pause_check": wait_while_paused,
                 },
                 "outputs": [
                     "model_state_dict",

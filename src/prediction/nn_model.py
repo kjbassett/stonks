@@ -20,6 +20,7 @@ from src.ml_diagnostics.checks import (
     compute_classification_metrics,
     compute_within_bar_rank_correlation,
 )
+from src.utils.pause import is_stop_requested, wait_while_paused
 
 # Max L2 norm for gradient clipping during training.
 MAX_GRAD_NORM = 1.0
@@ -534,6 +535,11 @@ async def train_numerical_model(
             break
         if pause_check is not None:
             await pause_check()
+        if is_stop_requested():
+            # Leaves with the best checkpoint already saved, so the organism
+            # still scores rather than the whole population being lost.
+            _log.warning("Stop requested; ending training at epoch %d.", epoch)
+            break
         # --- Training ---
         model.train()  # signal to layers like dropout to act differently
         for x_batch, y_batch, weights, _ in tqdm(
