@@ -4,8 +4,9 @@ Three things the training query needs and cannot cheaply derive inline.
 
 A **spread estimate**, because the backtest fills at the close for free. Schwab
 charges $0 commission on listed stock, so the fee side is nearly right, but the
-bid-ask spread is a real cost that appears on no fee schedule. Estimated from
-high/low rather than quotes, which are not stored.
+bid-ask spread is a real cost that appears on no fee schedule. Quotes are not
+stored, so it is built from the minimum price increment and how continuously
+the name trades -- see estimate_spread for why nothing range-based works.
 
 A **volatility scale**, because the target is a raw return and per-name hourly
 volatility spans 6.3x between the 10th and 90th percentile. Squared error is
@@ -27,7 +28,6 @@ it unchanged would leak the future into the training set.
 """
 
 import logging
-import math
 from typing import Tuple
 
 import numpy as np
@@ -58,19 +58,24 @@ RETURN_STD_MIN_OBSERVATIONS = 20
 # name turns a normal move into an enormous target and poisons the loss.
 MIN_RETURN_STD = 1e-4
 
-# Bars averaged into one spread estimate. Corwin-Schultz is unbiased only in
-# expectation, so a single pair is mostly noise -- about a third come out
-# negative. 140 session bars is roughly a trading month, the horizon the authors
-# average over.
+# Bars averaged into one spread estimate. Smooths the minute counts without
+# hiding a name whose liquidity is genuinely changing. 140 session bars is
+# roughly a trading month.
 SPREAD_AVERAGE_BARS = 140
 SPREAD_MIN_OBSERVATIONS = 20
+
+# US equities quote in whole cents above $1, so a continuously traded name is
+# one tick wide and that tick is the whole spread.
+TICK_SIZE = 0.01
+MINUTES_PER_BAR = 60.0
+
+# Floor on the traded share, capping the widening at 50x. Without it a name
+# that printed one minute in a month reads as a 60x spread on no evidence.
+MIN_MINUTES_TRADED_SHARE = 0.02
 
 # Same-hour observations behind the volume norm. Grouped by hour, so these are
 # trading days.
 VOLUME_MEDIAN_DAYS = 20
-
-# Corwin-Schultz denominator, 3 - 2*sqrt(2).
-_CS_DENOMINATOR = 3.0 - 2.0 * math.sqrt(2.0)
 
 # Extra history read before a requested window so the deepest rolling window can
 # fill. The widest need is RETURN_STD_WINDOW observations of 21-bar returns,
@@ -136,45 +141,35 @@ ORDER BY t.company_id, t.end
 """
 
 
-def corwin_schultz_spread(
-    high: pd.Series, low: pd.Series, date: pd.Series
+def estimate_spread(
+    close: pd.Series, row_count: pd.Series
 ) -> pd.Series:
-    """Estimate the proportional bid-ask spread from consecutive bar ranges.
+    """Estimate the proportional bid-ask spread from the tick size and activity.
 
-    One bar's range holds one bar of volatility plus the spread; two bars hold
-    twice the volatility and the same spread. Solving those identifies the
-    spread without a quote, and because it uses the ratio of the two windows the
-    bar length cancels -- the formula is the same for minute or hour bars.
+    Every range-based estimator measures volatility here, not spread: the
+    published Corwin-Schultz reading correlated 0.69 with volatility across
+    4442 companies and ranked NVDA as costlier than Coca-Cola, when both are
+    one tick wide. The median minute range correlates 0.85. A bar's range is
+    dominated by how far the price travelled, and no amount of averaging
+    separates that from the quote.
 
-    Bar t is paired with t-1, not t+1 as published, so nothing reads forward.
-    Estimates are returned raw: they are averaged before flooring, because the
-    estimator is unbiased only in the mean.
+    What does separate them is structural. A stock quoted at the minimum
+    increment has a spread of exactly one tick, and a market maker only quotes
+    wider when it cannot turn over inventory -- which shows up as minutes with
+    no trade at all, a measure that owes nothing to volatility.
 
     Args:
-        high: Bar highs, ordered oldest first within one company.
-        low: Bar lows, aligned with ``high``.
-        date: Trading date per bar, to drop pairs spanning a session.
+        close: Bar closes, ordered oldest first within one company.
+        row_count: Minutes that actually traded in each bar.
 
     Returns:
-        Proportional spread per bar, negatives included. NaN on the first bar of
-        each trading day and wherever a price is non-positive.
+        Proportional spread per bar, NaN until the window has enough bars.
     """
-    previous_high, previous_low = high.shift(1), low.shift(1)
-    with np.errstate(divide="ignore", invalid="ignore"):
-        beta = (np.log(previous_high / previous_low) ** 2
-                + np.log(high / low) ** 2)
-        two_bar_high = np.maximum(high, previous_high)
-        two_bar_low = np.minimum(low, previous_low)
-        gamma = np.log(two_bar_high / two_bar_low) ** 2
-        alpha = ((np.sqrt(2.0 * beta) - np.sqrt(beta)) / _CS_DENOMINATOR
-                 - np.sqrt(gamma / _CS_DENOMINATOR))
-        spread = 2.0 * (np.exp(alpha) - 1.0) / (1.0 + np.exp(alpha))
-    # A pair spanning a session carries the overnight gap in its two-bar range,
-    # which inflates gamma and drags the estimate down: measured at 1.2bp
-    # against 7.7bp within-day on AAPL. The authors adjust for it; dropping it
-    # is the same correction with less machinery.
-    is_first_bar_of_day = date != date.shift(1)
-    return pd.Series(spread, index=high.index).where(~is_first_bar_of_day)
+    minutes_traded_share = (row_count / MINUTES_PER_BAR).clip(
+        lower=MIN_MINUTES_TRADED_SHARE, upper=1.0)
+    one_tick_share = TICK_SIZE / close.where(close > 0)
+    return (one_tick_share / minutes_traded_share).rolling(
+        SPREAD_AVERAGE_BARS, min_periods=SPREAD_MIN_OBSERVATIONS).mean()
 
 
 def trailing_return_std(close: pd.Series, offset: int) -> pd.Series:
@@ -252,13 +247,7 @@ def compute_metrics(bars: pd.DataFrame) -> pd.DataFrame:
         A frame of the key columns plus every value column.
     """
     out = bars[["company_id", "date", "hour"]].copy()
-    raw_spread = corwin_schultz_spread(bars["high"], bars["low"], bars["date"])
-    # Mean, then floor. The estimator recovers the spread in expectation, so
-    # averaging is what the derivation entitles you to; a median of this
-    # left-skewed distribution read ~3x high (AAPL 7.2bp against 2.2bp).
-    out["spread_pct_est"] = raw_spread.rolling(
-        SPREAD_AVERAGE_BARS, min_periods=SPREAD_MIN_OBSERVATIONS
-    ).mean().clip(lower=0.0)
+    out["spread_pct_est"] = estimate_spread(bars["close"], bars["row_count"])
     out["volume_to_hour_of_day_median_ratio"] = volume_to_hour_of_day_median(bars)
     out["overnight_gap_pct"] = overnight_gap(bars)
     for offset in RETURN_STD_OFFSETS:
