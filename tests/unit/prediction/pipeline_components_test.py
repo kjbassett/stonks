@@ -4,6 +4,7 @@ import os
 import shutil
 import tempfile
 import unittest
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import numpy as np
 import pandas as pd
@@ -11,9 +12,74 @@ import pandas as pd
 from src.prediction.pipeline_components import (
     NO_EMBEDDINGS,
     filter_out_missing_data,
+    load_data,
     load_embedding_lookup,
     save_embedding_lookup,
 )
+
+
+class TestTrainingUniverse(unittest.IsolatedAsyncioTestCase):
+    """Training saw every company; the strategy can only trade the watchlist.
+
+    Learning from thin names it will never buy spends the model's capacity on
+    moves that are almost entirely their own noise.
+    """
+
+    def setUp(self):
+        self.compiler = MagicMock(get_data=AsyncMock(
+            return_value=pd.DataFrame(
+                columns=["symbol", "timestamp", "close"])))
+
+    async def load(self, **kwargs):
+        manager = MagicMock()
+        manager.get_dao.return_value = self.compiler
+        with patch("src.prediction.pipeline_components.dao_manager", manager),              patch("src.data_sources.watchlist.get_watchlist_symbols",
+                   AsyncMock(return_value=["AAA", "BBB"])),              patch("src.data_sources.watchlist.get_active_symbols",
+                   MagicMock(return_value=None)):
+            await load_data(0, 0, **kwargs)
+        return self.compiler.get_data.await_args
+
+    async def test_the_watchlist_is_what_training_loads(self):
+        # Act
+        _args, kwargs = await self.load(restrict_to_watchlist=True)
+        # Assert
+        self.assertEqual(kwargs.get("symbols"), ["AAA", "BBB"])
+
+    async def test_it_loads_everything_when_not_restricted(self):
+        # Arrange - the default, so nothing that already calls load_data
+        # silently narrows.
+        _args, kwargs = await self.load(restrict_to_watchlist=False)
+        # Assert
+        self.assertIsNone(kwargs.get("symbols"))
+
+    async def test_an_explicit_list_wins(self):
+        # Arrange - edge case: a caller naming symbols means those symbols.
+        _args, kwargs = await self.load(symbols=["ZZZ"],
+                                        restrict_to_watchlist=True)
+        self.assertEqual(kwargs.get("symbols"), ["ZZZ"])
+
+    async def test_an_active_filter_wins(self):
+        # Arrange - edge case: live prediction sets one, and it already
+        # includes held positions the watchlist may have dropped.
+        manager = MagicMock()
+        manager.get_dao.return_value = self.compiler
+        with patch("src.prediction.pipeline_components.dao_manager", manager),              patch("src.data_sources.watchlist.get_active_symbols",
+                   MagicMock(return_value=["HELD"])):
+            await load_data(0, 0, restrict_to_watchlist=True)
+        _args, kwargs = self.compiler.get_data.await_args
+        self.assertEqual(kwargs.get("symbols"), ["HELD"])
+
+    async def test_an_empty_watchlist_is_passed_through(self):
+        # Arrange - invalid input: an unbuilt watchlist must not silently
+        # become "train on everything".
+        manager = MagicMock()
+        manager.get_dao.return_value = self.compiler
+        with patch("src.prediction.pipeline_components.dao_manager", manager),              patch("src.data_sources.watchlist.get_watchlist_symbols",
+                   AsyncMock(return_value=[])),              patch("src.data_sources.watchlist.get_active_symbols",
+                   MagicMock(return_value=None)):
+            await load_data(0, 0, restrict_to_watchlist=True)
+        _args, kwargs = self.compiler.get_data.await_args
+        self.assertEqual(kwargs.get("symbols"), [])
 
 
 

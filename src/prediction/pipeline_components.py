@@ -32,6 +32,7 @@ async def load_data(
     keep_latest_only: bool = False,
     embedding_model_name: str = "all-MiniLM-L6-v2",
     symbols: Optional[List] = None,
+    restrict_to_watchlist: bool = False,
     include_after_hours: bool = False,
     include_market_context: bool = True,
     include_industry_context: bool = True,
@@ -54,6 +55,11 @@ async def load_data(
         include_cv_volume_ratio: Include CV-of-volume lag ratios.
         keep_latest_only: Keep only the most recent row per symbol.
         embedding_model_name: Sentence-transformer model for embedding lookup.
+        restrict_to_watchlist: Load only the companies the watchlist holds, so
+            training sees the universe the strategy can actually trade. Ignored
+            when symbols are supplied or a filter is already active. Note the
+            watchlist is measured over recent history, so a company that became
+            untradeable inside the training window is absent from all of it.
         include_market_context: Attach the all-market return for each bar, and
             the company's return relative to it.
         include_industry_context: Attach the company's IndustryOffice return for
@@ -74,8 +80,13 @@ async def load_data(
         min_timestamp = int(time.time()) + min_timestamp
     # Use actively set symbols filter when no explicit list was supplied.
     if symbols is None or not isinstance(symbols, list):
-        from src.data_sources.watchlist import get_active_symbols
+        from src.data_sources.watchlist import (
+            get_active_symbols,
+            get_watchlist_symbols,
+        )
         symbols = get_active_symbols()
+        if symbols is None and restrict_to_watchlist:
+            symbols = await get_watchlist_symbols()
     structured_data_dao = dao_manager.get_dao("DataCompiler")
     structured_data = await structured_data_dao.get_data(
         "hour",

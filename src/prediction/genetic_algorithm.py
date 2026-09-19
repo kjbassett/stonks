@@ -667,6 +667,12 @@ def create_model_space(max_timestamp, min_timestamp):
                     "include_cv_volume_ratio": "include_cv_volume_ratio",
                     "embedding_model_name": "embedding_model_name",
                     "include_after_hours": False,
+                    # Trained on the universe the strategy can trade. Without
+                    # it the model learned mostly from thin names it will never
+                    # buy, whose moves are almost all their own noise: the
+                    # market explains 5% of an average company's hourly
+                    # variance against 24% of the fifty most traded.
+                    "restrict_to_watchlist": True,
                     # Stated rather than left to the default so the logged DNA
                     # records whether a run had market context, and pinned
                     # rather than searched: these are consumed by the first
@@ -695,6 +701,12 @@ def create_model_space(max_timestamp, min_timestamp):
                     "keep_latest_only": True,
                     "embedding_model_name": "embedding_model_name",
                     "include_after_hours": False,
+                    # Trained on the universe the strategy can trade. Without
+                    # it the model learned mostly from thin names it will never
+                    # buy, whose moves are almost all their own noise: the
+                    # market explains 5% of an average company's hourly
+                    # variance against 24% of the fifty most traded.
+                    "restrict_to_watchlist": True,
                     # Stated rather than left to the default so the logged DNA
                     # records whether a run had market context, and pinned
                     # rather than searched: these are consumed by the first
