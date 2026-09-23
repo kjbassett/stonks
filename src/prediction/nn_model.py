@@ -369,7 +369,7 @@ async def _run_validation(
     device: torch.device,
     desc: str = "val",
     val_batches: int | None = None,
-    pause_check: Optional[Callable] = None,
+    pause_check: Optional[Callable] = wait_while_paused,
     loss_label: str = "NLL",
 ) -> tuple[float, pd.DataFrame, float]:
     """Run a validation pass over exactly val_batches batches (or all if None).
@@ -499,7 +499,7 @@ async def train_numerical_model(
     patience: int = 10,
     val_batches: int | None = None,
     val_smoothing_window: int = 3,
-    pause_check: Optional[Callable] = None,
+    pause_check: Optional[Callable] = wait_while_paused,
     loss_label: str = "NLL",
     early_stopping_metric: str = SELECT_ON_VALIDATION_LOSS,
 ):
@@ -732,7 +732,7 @@ async def train_model(
     false_positive_weight: float = 1.0,
     val_batches: int | None = None,
     val_smoothing_window: int = 3,
-    pause_check: Optional[Callable] = None,
+    pause_check: Optional[Callable] = wait_while_paused,
     early_stopping_metric: str = SELECT_ON_VALIDATION_LOSS,
     warmup_max_epochs: int = 0,
     warmup_patience: int = 10,

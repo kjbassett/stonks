@@ -1,5 +1,6 @@
 """Unit tests for src/prediction/genetic_algorithm.py."""
 
+import json
 import os
 import shutil
 import tempfile
@@ -883,3 +884,31 @@ class TestTrainingSchedule(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestModelSpaceIsSerializable(unittest.TestCase):
+    """ezmt writes the DNA to disk as JSON after an organism finishes.
+
+    A callable in a step's kwargs raises there, which costs the whole run --
+    a pause hook passed this way killed one 5.5 hours in, after training and
+    backtesting had already succeeded.
+    """
+
+    def kwargs_of(self, model_space):
+        """Every step's kwargs, train and inference alike."""
+        return [step[phase]["kwargs"]
+                for step in model_space
+                for phase in ("train", "inference")
+                if step.get(phase) and "kwargs" in step[phase]]
+
+    def test_every_step_kwarg_survives_a_round_trip_to_json(self):
+        # Arrange
+        model_space, _hyperparams, _funcs = create_model_space(0, 0)
+        # Act / Assert
+        for kwargs in self.kwargs_of(model_space):
+            json.dumps(kwargs)
+
+    def test_a_callable_would_be_caught(self):
+        # Arrange - the defect itself, to prove the check has teeth.
+        with self.assertRaises(TypeError):
+            json.dumps({"pause_check": lambda: None})
