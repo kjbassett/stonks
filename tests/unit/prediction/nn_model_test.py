@@ -5,7 +5,7 @@ import unittest
 
 import torch.nn.functional as F
 from src.prediction.nn_model import (
-    SELECT_ON_RANK_CORRELATION,
+    SELECT_ON_MEAN_SQUARED_ERROR,
     SELECT_ON_VALIDATION_LOSS,
     asymmetric_nll_loss,
     selection_value,
@@ -134,7 +134,7 @@ class TestRunValidation(unittest.IsolatedAsyncioTestCase):
         )
 
         # Act
-        val_loss, predictions, _rank_correlation = await _run_validation(
+        val_loss, predictions, mean_squared_error = await _run_validation(
             model, loader, loss_fn, torch.device("cpu"), desc="test"
         )
 
@@ -143,6 +143,8 @@ class TestRunValidation(unittest.IsolatedAsyncioTestCase):
         expected = float((predictions["target"] ** 2).mean())
         self.assertAlmostEqual(val_loss, expected, places=4)
         self.assertLess(val_loss, expected * batch_size / 2)
+        # Neutral weights make the asymmetric MSE plain MSE, so the two agree.
+        self.assertAlmostEqual(mean_squared_error, val_loss, places=4)
 
 
 class TestVarianceHeadInit(unittest.TestCase):
@@ -327,22 +329,25 @@ class TestSelectionValue(unittest.TestCase):
         self.assertEqual(
             selection_value(0.42, 0.03, SELECT_ON_VALIDATION_LOSS), 0.42)
 
-    def test_rank_selection_negates_so_lower_is_better(self):
-        # Arrange - the loop keeps the lowest value it has seen, and a higher
-        # correlation is better, so the sign has to flip.
+    def test_mse_selection_returns_the_mse_unchanged(self):
         self.assertEqual(
-            selection_value(0.42, 0.03, SELECT_ON_RANK_CORRELATION), -0.03)
+            selection_value(0.42, 0.03, SELECT_ON_MEAN_SQUARED_ERROR), 0.03)
 
-    def test_a_better_ranking_sorts_below_a_worse_one(self):
-        better = selection_value(9.9, 0.05, SELECT_ON_RANK_CORRELATION)
-        worse = selection_value(0.1, 0.01, SELECT_ON_RANK_CORRELATION)
+    def test_a_more_accurate_mean_sorts_below_a_less_accurate_one(self):
+        better = selection_value(9.9, 0.01, SELECT_ON_MEAN_SQUARED_ERROR)
+        worse = selection_value(0.1, 0.05, SELECT_ON_MEAN_SQUARED_ERROR)
         self.assertLess(better, worse)
 
-    def test_rank_selection_ignores_the_loss_entirely(self):
-        # Arrange - the whole point: a good NLL must not win on its own.
+    def test_mse_selection_ignores_the_loss_entirely(self):
+        # Arrange - the whole point: an NLL bought with inflated variance must not win.
         self.assertEqual(
-            selection_value(0.01, 0.02, SELECT_ON_RANK_CORRELATION),
-            selection_value(99.0, 0.02, SELECT_ON_RANK_CORRELATION))
+            selection_value(0.01, 0.02, SELECT_ON_MEAN_SQUARED_ERROR),
+            selection_value(99.0, 0.02, SELECT_ON_MEAN_SQUARED_ERROR))
+
+    def test_rank_correlation_is_no_longer_a_metric(self):
+        # Arrange - removed: it cannot see the sign every selection rule gates on.
+        with self.assertRaises(ValueError):
+            selection_value(0.4, 0.02, "rank_correlation")
 
     def test_an_unknown_metric_is_rejected(self):
         # Arrange - invalid input: silently defaulting would hide a typo'd gene.

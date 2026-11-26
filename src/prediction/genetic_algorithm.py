@@ -595,7 +595,7 @@ def create_model_space(max_timestamp, min_timestamp):
         # Which validation number picks the checkpoint. nll_beta stops the NLL
         # phase wrecking the mean, but the kept model is still whichever scored
         # best on the selection metric -- so with NLL selection a repaired mean
-        # never gets chosen. The two only work together.
+        # never gets chosen. The two only work together. MSE picks on the mean alone.
         "early_stopping_metric": DiscreteNonOrdinal(list(EARLY_STOPPING_METRICS)),
         # Inverse-density sample weights: upweight the rare large moves, which
         # are the only ones the strategy ever acts on. Implemented all along in

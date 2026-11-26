@@ -387,7 +387,7 @@ async def _run_validation(
             (e.g. "MSE(warmup)" during a mean-only warm-up phase, "NLL" otherwise).
 
     Returns:
-        Tuple of (val_loss, predictions_df, within-bar rank correlation).
+        Tuple of (val_loss, predictions_df, unweighted MSE of the mean).
     """
     model.eval()
     val_loss = 0.0
@@ -447,41 +447,41 @@ async def _run_validation(
         m["true_negative_pct"] * 100, m["false_negative_pct"] * 100,
         m["precision"] * 100, m["recall"] * 100, m["accuracy"] * 100, m["f1_score"],
     )
-    return val_loss, predictions, rank_correlation
+    return val_loss, predictions, float(mse)
 
 
 # Which validation number decides the kept checkpoint. Gaussian NLL rewards a
 # calibrated variance as much as an accurate mean, so a model predicting roughly
 # zero with honest uncertainty scores well on it: 31 of 32 organisms ended the
 # NLL phase with a worse mean than their MSE warm-up while their NLL improved.
-# The rank correlation is what the strategy consumes -- it ranks symbols inside
-# one bar and buys the top slice.
+# MSE of the mean scores sign and size, which every selection rule and weighting
+# consumes, and the variance head cannot game it. Rank correlation was tried and
+# dropped: it is blind to sign and scale, so it cannot see the > 0 gate.
 SELECT_ON_VALIDATION_LOSS = "validation_loss"
-SELECT_ON_RANK_CORRELATION = "rank_correlation"
-EARLY_STOPPING_METRICS = (SELECT_ON_VALIDATION_LOSS, SELECT_ON_RANK_CORRELATION)
+SELECT_ON_MEAN_SQUARED_ERROR = "mean_squared_error"
+EARLY_STOPPING_METRICS = (SELECT_ON_VALIDATION_LOSS, SELECT_ON_MEAN_SQUARED_ERROR)
 
 
 def selection_value(
-    val_loss: float, rank_correlation: float, early_stopping_metric: str
+    val_loss: float, mean_squared_error: float, early_stopping_metric: str
 ) -> float:
     """Return the number to minimise for checkpoint selection.
 
     Args:
         val_loss: Validation loss for this pass.
-        rank_correlation: Within-bar rank correlation for this pass.
+        mean_squared_error: Unweighted MSE of the mean for this pass.
         early_stopping_metric: One of EARLY_STOPPING_METRICS.
 
     Returns:
-        A value where lower is better, so one comparison serves both.
+        The chosen metric; lower is better for both.
 
     Raises:
         ValueError: On an unknown metric.
     """
     if early_stopping_metric == SELECT_ON_VALIDATION_LOSS:
         return val_loss
-    if early_stopping_metric == SELECT_ON_RANK_CORRELATION:
-        # Negated: the loop keeps the lowest value it has seen.
-        return -rank_correlation
+    if early_stopping_metric == SELECT_ON_MEAN_SQUARED_ERROR:
+        return mean_squared_error
     raise ValueError(
         f"early_stopping_metric must be one of {EARLY_STOPPING_METRICS}")
 
@@ -565,7 +565,7 @@ async def train_numerical_model(
             if global_step % batches_before_validation != 0:
                 continue
 
-            val_loss, predictions, rank_correlation = await _run_validation(
+            val_loss, predictions, mean_squared_error = await _run_validation(
                 model, test_loader, loss_fn, device, desc=f"Epoch {epoch+1} [val]",
                 val_batches=val_batches, pause_check=pause_check, loss_label=loss_label,
             )
@@ -573,7 +573,7 @@ async def train_numerical_model(
 
             # --- Trailing-average best-model selection ---
             val_loss_window.append(
-                selection_value(val_loss, rank_correlation, early_stopping_metric))
+                selection_value(val_loss, mean_squared_error, early_stopping_metric))
             smoothed = sum(val_loss_window) / len(val_loss_window)
             if smoothed < best_smoothed_loss:
                 best_smoothed_loss = smoothed
@@ -604,7 +604,7 @@ async def train_numerical_model(
     # If validation never fired, do a final pass now so we always return a valid checkpoint.
     if best_state_dict is None:
         _log.info("Validation never fired — running final validation pass.")
-        val_loss, predictions, _rank_correlation = await _run_validation(
+        val_loss, predictions, _mean_squared_error = await _run_validation(
             model, test_loader, loss_fn, device, desc="final val", val_batches=val_batches,
             pause_check=pause_check, loss_label=loss_label,
         )
