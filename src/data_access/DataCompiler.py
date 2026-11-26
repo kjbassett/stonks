@@ -19,6 +19,11 @@ _log = logging.getLogger("data_access.data_compiler")
 # value that is definitionally arbitrary.
 FLAT_BAR_CLOSE_LOCATION = 0.5
 
+# Bars with this few traded minutes or fewer are not training rows. Applied in
+# construct_full_query, after the window functions, so the bars around a thin
+# one still lag and lead through it instead of skipping it.
+MAX_THIN_BAR_MINUTES = 5
+
 # The row sequence every window function runs over when after-hours bars are
 # excluded. Bars exist for UTC hours 8-23 while the regular session is 14-20, so
 # more than half of them are outside it. Filtering here rather than in the outer
@@ -223,6 +228,7 @@ def construct_query(
         include_market_context=include_market_context,
         include_industry_context=include_industry_context,
         target_type=target_type,
+        has_row_count=aggregation_interval != "minute",
     )
     return query, params
 
@@ -301,7 +307,6 @@ def construct_inner_query(
             "io.name AS industry_office",
         ]
         columns += construct_bar_shape_columns()
-        filters.append("t.row_count > 5")
     joins += [
         "JOIN Industry i ON c.industry_id = i.id",
         "JOIN IndustryOffice io ON i.office_id = io.id",
@@ -1017,17 +1022,18 @@ def construct_full_query(
     include_market_residuals=False,
     include_industry_residuals=False,
     target_type=TARGET_RETURN,
+    has_row_count=True,
 ):
-    # is_after_hours filters on a column the inner query computes, so it stays
-    # an outer condition rather than moving into construct_inner_query's own
-    # filters: the inner query's window functions need their whole row sequence
-    # intact, and a WHERE there would truncate it.
+    # Row filters live here, not in construct_inner_query: the inner query's
+    # window functions need their whole row sequence intact, and a WHERE there
+    # would truncate it.
     #
-    # It is now belt and braces. When include_after_hours is False the inner
-    # query already draws from SESSION_BARS_CTE, so every row satisfies this
-    # anyway. Keeping it costs nothing and states the intent at the point the
-    # rows are selected.
+    # is_after_hours is belt and braces. When include_after_hours is False the
+    # inner query already draws from SESSION_BARS_CTE, so every row satisfies
+    # it anyway. Keeping it costs nothing and states the intent here.
     conditions = []
+    if has_row_count:
+        conditions.append(f"row_count > {MAX_THIN_BAR_MINUTES}")
     if not include_after_hours:
         conditions.append("is_after_hours = 0")
     if include_target:

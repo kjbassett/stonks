@@ -9,6 +9,7 @@ from src.data_access.DataCompiler import (
     COMPANY_METRICS_ALIAS,
     MAX_ABS_TARGET,
     MAX_ABS_TARGET_SIGMAS,
+    MAX_THIN_BAR_MINUTES,
     MIN_CONTEXT_GROUP_SIZE,
     RISK_ADJUSTED_OFFSETS,
     SESSION_BARS_TABLE,
@@ -18,6 +19,7 @@ from src.data_access.DataCompiler import (
     construct_company_metrics_columns,
     max_abs_target,
     construct_calculated_columns,
+    construct_full_query,
     construct_context_residual_columns,
     construct_industry_performance_columns,
     NEWS_QUERY_COLUMNS,
@@ -810,6 +812,57 @@ class TestTheClockAgainstRealRows(unittest.TestCase):
         frame = self.compile_frame(target_offset=3)
         # Assert
         self.assertAlmostEqual(frame.iloc[0]["target"], 1.0)
+
+    def thin_out_second_session_bar(self):
+        """Mark the 110 bar of day one as barely traded."""
+        self.con.execute(
+            "UPDATE TradingDataAggregation SET row_count = ? WHERE close = 110.0",
+            (MAX_THIN_BAR_MINUTES,),
+        )
+
+    def test_a_thin_bar_is_not_a_row(self):
+        # Arrange
+        self.thin_out_second_session_bar()
+        # Act
+        frame = self.compile_frame()
+        # Assert
+        self.assertNotIn(110.0, frame["close"].tolist())
+
+    def test_the_target_still_steps_onto_a_thin_bar(self):
+        # Arrange - skipping it would make the target 100 -> 120.
+        self.thin_out_second_session_bar()
+        # Act
+        frame = self.compile_frame()
+        # Assert - 100 -> 110
+        self.assertAlmostEqual(frame.iloc[0]["target"], 0.10)
+
+    def test_a_lag_still_steps_onto_a_thin_bar(self):
+        # Arrange - skipping it would make the 120 bar lag to 100.
+        self.thin_out_second_session_bar()
+        # Act
+        frame = self.compile_frame(max_window=1, num_windows=1)
+        # Assert
+        row = frame[frame["close"] == 120.0].iloc[0]
+        self.assertAlmostEqual(row["close_ratio_lag_1"], 120.0 / 110.0)
+
+    def test_latest_only_skips_a_thin_final_bar(self):
+        # Arrange - the newest bar (220) is thin.
+        self.con.execute(
+            "UPDATE TradingDataAggregation SET row_count = 0 WHERE close = 220.0"
+        )
+        # Act
+        frame = self.compile_frame(include_target=False, keep_latest_only=True)
+        # Assert
+        self.assertEqual(frame["close"].tolist(), [210.0])
+
+    def test_minute_bars_have_no_row_count_filter(self):
+        # Arrange - minute rows carry no row_count column.
+        inner_query = "SELECT 1 AS timestamp, 'AAA' AS symbol"
+        # Act
+        query = construct_full_query(inner_query, False, False, 1,
+                                     has_row_count=False)
+        # Assert
+        self.assertNotIn("row_count", query)
 
     def test_asking_for_after_hours_puts_them_back(self):
         # Arrange - the inverse case, so the flag is proven to do something.
