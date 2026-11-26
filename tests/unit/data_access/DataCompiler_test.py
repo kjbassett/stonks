@@ -2,6 +2,7 @@ import unittest
 
 import sqlite3
 
+import numpy as np
 import pandas as pd
 
 from src.data_access.DataCompiler import (
@@ -19,7 +20,9 @@ from src.data_access.DataCompiler import (
     construct_calculated_columns,
     construct_context_residual_columns,
     construct_industry_performance_columns,
-    construct_news_columns,
+    NEWS_QUERY_COLUMNS,
+    attach_news_columns,
+    construct_news_query,
     construct_query,
     construct_target_column,
     context_windows,
@@ -153,100 +156,168 @@ class TestConstructCalculatedColumns(unittest.TestCase):
         self.assertIn("PARTITION BY t.company_id", cols[0])
 
 
-class TestConstructNewsColumns(unittest.TestCase):
-    """The RankedNews CTE must stay scoped to the requested companies/time
-    window — otherwise it joins News/NewsCompanyLink against all history for
-    every company on every call (confirmed: this took a query from 26s to 58
-    minutes in production before this scoping was added)."""
+class TestConstructNewsQuery(unittest.TestCase):
+    def test_binds_symbols_then_the_time_window(self):
+        # Act
+        query, params = construct_news_query(["AAPL", "MSFT"], 100, 200)
 
-    def test_returns_empty_when_num_news_zero(self):
-        result = construct_news_columns("hour", 0, 86400)
-        self.assertEqual(result, ([], [], [], ()))
+        # Assert
+        self.assertIn("c.symbol IN (?,?)", query)
+        self.assertEqual(params, ("AAPL", "MSFT", 100, 200))
 
-    def test_cte_scopes_to_symbols_when_given(self):
-        cte, _cols, _joins, params = construct_news_columns(
-            "hour", 1, 86400, symbols=["AAPL", "MSFT"]
-        )
-        cte_text = cte[0]
-        self.assertIn("JOIN Company c2 ON t.company_id = c2.id", cte_text)
-        self.assertIn("c2.symbol IN (?,?)", cte_text)
-        self.assertEqual(params, ("AAPL", "MSFT"))
+    def test_values_are_never_interpolated(self):
+        # Act - edge: a hostile symbol must stay a bound parameter
+        query, params = construct_news_query(["X'); DROP TABLE News;--"], 0, 1)
 
-    def test_cte_omits_company_scope_when_no_symbols(self):
-        cte, _cols, _joins, params = construct_news_columns("hour", 1, 86400)
-        self.assertNotIn("Company c2", cte[0])
-        self.assertEqual(params, ())
+        # Assert
+        self.assertNotIn("DROP", query)
+        self.assertIn("X'); DROP TABLE News;--", params)
 
-    def test_cte_scopes_to_min_timestamp(self):
-        cte, _cols, _joins, _params = construct_news_columns(
-            "hour", 1, 86400, min_timestamp=1700000000
-        )
-        self.assertIn("t.end >= 1700000000", cte[0])
+    def test_selects_the_columns_attach_expects(self):
+        # Arrange
+        connection = sqlite3.connect(":memory:")
+        connection.executescript("""
+            CREATE TABLE Company (id INTEGER, symbol TEXT);
+            CREATE TABLE News (id TEXT, timestamp INTEGER);
+            CREATE TABLE NewsCompanyLink (company_id INTEGER, news_id TEXT, sentiment TEXT);
+            INSERT INTO Company VALUES (1, 'AAPL'), (2, 'MSFT');
+            INSERT INTO News VALUES ('a', 150), ('b', 150), ('late', 999);
+            INSERT INTO NewsCompanyLink VALUES (1, 'a', 'positive'), (2, 'b', 'negative'),
+                                               (1, 'late', 'positive');
+        """)
+        query, params = construct_news_query(["AAPL"], 100, 200)
 
-    def test_cte_scopes_to_max_timestamp(self):
-        cte, _cols, _joins, _params = construct_news_columns(
-            "hour", 1, 86400, max_timestamp=1800000000
-        )
-        self.assertIn("t.end <= 1800000000", cte[0])
+        # Act
+        news = pd.read_sql(query, connection, params=params)
 
-    def test_cte_omits_time_bounds_when_unset(self):
-        cte, _cols, _joins, _params = construct_news_columns("hour", 1, 86400)
-        self.assertNotIn("t.end >=", cte[0])
-        self.assertNotIn("t.end <=", cte[0])
+        # Assert - only AAPL's in-window article
+        self.assertEqual(list(news.columns), NEWS_QUERY_COLUMNS)
+        self.assertEqual(news["news_id"].tolist(), ["a"])
 
-    def test_columns_and_joins_scale_with_num_news(self):
-        _cte, cols, joins, _params = construct_news_columns("hour", 2, 86400)
-        self.assertEqual(len(joins), 2)
-        col_text = " ".join(cols)
-        self.assertIn("news1_id", col_text)
-        self.assertIn("news2_id", col_text)
-        self.assertIn("n1.rn = 1", joins[0])
-        self.assertIn("n2.rn = 2", joins[1])
+    def test_an_empty_symbol_list_matches_nothing(self):
+        # Arrange - invalid input: no companies to fetch for
+        connection = sqlite3.connect(":memory:")
+        connection.executescript("""
+            CREATE TABLE Company (id INTEGER, symbol TEXT);
+            CREATE TABLE News (id TEXT, timestamp INTEGER);
+            CREATE TABLE NewsCompanyLink (company_id INTEGER, news_id TEXT, sentiment TEXT);
+        """)
+        query, params = construct_news_query([], 0, 1)
 
-    def test_minute_aggregation_uses_trading_data(self):
-        cte, _cols, _joins, _params = construct_news_columns("minute", 1, 86400)
-        self.assertIn("FROM TradingData t", cte[0])
-        self.assertIn("t.timestamp AS trade_ts", cte[0])
+        # Act
+        news = pd.read_sql(query, connection, params=params)
 
-    def test_hour_aggregation_uses_trading_data_aggregation(self):
-        cte, _cols, _joins, _params = construct_news_columns("hour", 1, 86400)
-        self.assertIn("FROM TradingDataAggregation t", cte[0])
-        self.assertIn("t.end AS trade_ts", cte[0])
-
-    def test_unsupported_aggregation_raises(self):
-        with self.assertRaises(ValueError):
-            construct_news_columns("daily", 1, 86400)
+        # Assert
+        self.assertTrue(news.empty)
 
 
-class TestConstructQueryNewsParamOrdering(unittest.TestCase):
-    """The CTE's ? placeholders appear before the outer query's in the final
-    SQL text, so params must be ordered to match — a mismatch here silently
-    binds the wrong values to the wrong placeholders."""
+class TestAttachNewsColumns(unittest.TestCase):
+    """Same rules the SQL join enforced: at or before the bar, within the threshold."""
 
-    def test_news_params_precede_outer_symbol_params(self):
-        symbols = ["AAPL", "MSFT"]
-        query, params = construct_query(
-            "hour",
-            min_timestamp=1700000000,
-            num_news=1,
-            news_history_threshold=86400,
-            symbols=symbols,
-        )
-        # Both the CTE's Company-scoping join and the outer c.symbol IN (...)
-        # filter bind the same two symbols, so params should contain them twice.
-        self.assertEqual(params, ("AAPL", "MSFT", "AAPL", "MSFT"))
-        # Sanity: the CTE text (containing the first placeholder pair) really
-        # does appear before the outer SELECT's filter in the final query.
-        cte_pos = query.find("RankedNews")
-        outer_filter_pos = query.find("c.symbol IN")
-        self.assertGreater(outer_filter_pos, cte_pos)
+    THRESHOLD = 100
 
-    def test_no_news_params_when_num_news_zero(self):
-        query, params = construct_query(
-            "hour", min_timestamp=1700000000, num_news=0, symbols=["AAPL"]
-        )
-        self.assertEqual(params, ("AAPL",))
-        self.assertNotIn("RankedNews", query)
+    def make_news(self, rows: list) -> pd.DataFrame:
+        return pd.DataFrame(rows, columns=NEWS_QUERY_COLUMNS)
+
+    def test_attaches_the_newest_articles_in_order(self):
+        # Arrange
+        bars = pd.DataFrame({"symbol": ["AAA"], "timestamp": [1000]})
+        news = self.make_news([
+            ["AAA", "old", "negative", 920],
+            ["AAA", "new", "positive", 990],
+        ])
+
+        # Act
+        out = attach_news_columns(bars, news, 2, self.THRESHOLD)
+
+        # Assert
+        self.assertEqual(out.loc[0, "news1_id"], "new")
+        self.assertEqual(out.loc[0, "news1_sentiment"], 1.0)
+        self.assertEqual(out.loc[0, "news1_age"], 10)
+        self.assertEqual(out.loc[0, "news2_id"], "old")
+        self.assertEqual(out.loc[0, "news2_sentiment"], -1.0)
+
+    def test_never_attaches_an_article_published_after_the_bar(self):
+        # Arrange - edge: lookahead would make any result meaningless
+        bars = pd.DataFrame({"symbol": ["AAA"], "timestamp": [1000]})
+        news = self.make_news([["AAA", "future", "positive", 1001]])
+
+        # Act
+        out = attach_news_columns(bars, news, 1, self.THRESHOLD)
+
+        # Assert
+        self.assertIsNone(out.loc[0, "news1_id"])
+        self.assertEqual(out.loc[0, "news1_sentiment"], 0.0)
+        self.assertTrue(np.isnan(out.loc[0, "news1_age"]))
+
+    def test_an_article_published_at_the_bar_end_counts(self):
+        # Arrange - edge: the SQL used <=
+        bars = pd.DataFrame({"symbol": ["AAA"], "timestamp": [1000]})
+        news = self.make_news([["AAA", "same", None, 1000]])
+
+        # Act
+        out = attach_news_columns(bars, news, 1, self.THRESHOLD)
+
+        # Assert - unscored sentiment reads as neutral
+        self.assertEqual(out.loc[0, "news1_id"], "same")
+        self.assertEqual(out.loc[0, "news1_sentiment"], 0.0)
+
+    def test_drops_articles_older_than_the_threshold(self):
+        # Arrange
+        bars = pd.DataFrame({"symbol": ["AAA"], "timestamp": [1000]})
+        news = self.make_news([["AAA", "stale", "positive", 1000 - self.THRESHOLD - 1]])
+
+        # Act
+        out = attach_news_columns(bars, news, 1, self.THRESHOLD)
+
+        # Assert
+        self.assertIsNone(out.loc[0, "news1_id"])
+
+    def test_never_borrows_another_companys_article(self):
+        # Arrange - edge: slot 2 must not reach into the previous symbol's rows
+        bars = pd.DataFrame({"symbol": ["BBB", "AAA"], "timestamp": [1000, 1000]})
+        news = self.make_news([
+            ["AAA", "a1", "positive", 990],
+            ["BBB", "b1", "negative", 995],
+        ])
+
+        # Act
+        out = attach_news_columns(bars, news, 2, self.THRESHOLD)
+
+        # Assert - original row order kept
+        self.assertEqual(out["news1_id"].tolist(), ["b1", "a1"])
+        self.assertEqual(out["news2_id"].tolist(), [None, None])
+
+    def test_no_articles_at_all_yields_empty_slots(self):
+        # Arrange
+        bars = pd.DataFrame({"symbol": ["AAA", "BBB"], "timestamp": [1000, 2000]})
+
+        # Act
+        out = attach_news_columns(bars, self.make_news([]), 1, self.THRESHOLD)
+
+        # Assert
+        self.assertEqual(out["news1_id"].tolist(), [None, None])
+        self.assertEqual(out["news1_sentiment"].tolist(), [0.0, 0.0])
+
+    def test_no_bars_yields_an_empty_frame_with_the_columns(self):
+        # Arrange
+        bars = pd.DataFrame({"symbol": pd.Series(dtype=object), "timestamp": pd.Series(dtype="int64")})
+        news = self.make_news([["AAA", "a1", "positive", 990]])
+
+        # Act
+        out = attach_news_columns(bars, news, 1, self.THRESHOLD)
+
+        # Assert
+        self.assertTrue(out.empty)
+        self.assertIn("news1_id", out.columns)
+
+    def test_a_bar_missing_its_symbol_column_is_rejected(self):
+        # Arrange - invalid input
+        bars = pd.DataFrame({"timestamp": [1000]})
+
+        # Act / Assert
+        with self.assertRaises(KeyError):
+            attach_news_columns(bars, self.make_news([]), 1, self.THRESHOLD)
 
 
 class TestIndustryPerformanceColumns(unittest.TestCase):
@@ -401,7 +472,7 @@ class TestContextInTheGeneratedQuery(unittest.TestCase):
 
     KWARGS = dict(
         min_timestamp=1000, max_timestamp=2000, max_window=24, num_windows=12,
-        num_news=1, target_offset=24, include_after_hours=False,
+        target_offset=24, include_after_hours=False,
     )
 
     def test_context_adds_no_window_functions(self):

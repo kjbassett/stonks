@@ -98,8 +98,6 @@ class DataCompiler(BaseDAO):
             max_timestamp,
             max_window,
             num_windows,
-            num_news,
-            news_history_threshold,
             include_target,
             target_offset,
             include_close_ratio,
@@ -121,8 +119,25 @@ class DataCompiler(BaseDAO):
         for col in data.columns:
             if col[:2] == "rn":
                 data = data.drop(columns=[col])
+        if num_news > 0:
+            data = await self._attach_news(data, num_news, news_history_threshold)
         _log.debug("Data dtypes: %s", data.dtypes.to_dict())
         return data
+
+    async def _attach_news(
+        self, data: pd.DataFrame, num_news: int, news_history_threshold: int
+    ) -> pd.DataFrame:
+        news = pd.DataFrame(columns=NEWS_QUERY_COLUMNS)
+        if not data.empty:
+            query, params = construct_news_query(
+                data["symbol"].unique().tolist(),
+                int(data["timestamp"].min()) - news_history_threshold,
+                int(data["timestamp"].max()),
+            )
+            news = await self.db.execute_query(
+                query, params, query_type="SELECT", return_type="DataFrame"
+            )
+        return attach_news_columns(data, news, num_news, news_history_threshold)
 
 
 # Rows whose target exceeds this absolute return are dropped rather than kept
@@ -166,8 +181,6 @@ def construct_query(
     max_timestamp: int = 0,
     max_window: int = 0,
     num_windows: int = 0,
-    num_news: int = 0,
-    news_history_threshold: int = 86400,
     include_target: bool = True,
     target_offset: any = "next_close",
     include_close_ratio: bool = True,
@@ -187,8 +200,6 @@ def construct_query(
         max_timestamp,
         max_window,
         num_windows,
-        num_news,
-        news_history_threshold,
         include_target,
         target_offset,
         include_close_ratio,
@@ -222,8 +233,6 @@ def construct_inner_query(
     max_timestamp: int = 0,
     max_window: int = 0,
     num_windows: int = 0,
-    num_news: int = 0,
-    news_history_threshold: int = 86400,
     include_target: bool = True,
     target_offset: any = "next_close",
     include_close_ratio: bool = True,
@@ -324,19 +333,6 @@ def construct_inner_query(
     # hour, day of week, and month of year
     columns += construct_dt_columns(aggregation_interval)
 
-    # news
-    news_cte, news_cols, news_joins, news_params = construct_news_columns(
-        aggregation_interval,
-        num_news,
-        news_history_threshold,
-        min_timestamp,
-        max_timestamp,
-        symbols,
-    )
-    ctes += news_cte
-    columns += news_cols
-    joins += news_joins
-
     # Precomputed market and industry returns for this bar. Joined rather
     # than aggregated here: the cross-sectional average is identical for every
     # company in a bar and for every organism in a population, so computing it
@@ -370,9 +366,7 @@ def construct_inner_query(
     if aggregation_interval != "minute":
         filters.append(f"t.interval = '{aggregation_interval}'")
 
-    # news_params (if any) come from the CTE, which is prepended before this
-    # SELECT in the final query text, so its ? placeholders must bind first.
-    params: tuple = news_params
+    params: tuple = ()
     if symbols:
         placeholders = ",".join("?" * len(symbols))
         filters.append(f"c.symbol IN ({placeholders})")
@@ -662,102 +656,94 @@ def construct_dt_columns(aggregation_interval):
     return columns
 
 
-def construct_news_columns(
-    aggregation_interval: str,
-    num_news: int,
-    news_history_threshold: int,
-    min_timestamp: int = 0,
-    max_timestamp: int = 0,
-    symbols: Optional[List[str]] = None,
-) -> tuple:
-    """Build CTEs, columns, joins, and params for news ID, sentiment, and age features.
+NEWS_QUERY_COLUMNS = ["symbol", "news_id", "sentiment", "news_timestamp"]
+SENTIMENT_SCORES = {"positive": 1.0, "negative": -1.0}
+# Neutral, unscored and absent articles all read as 0, as the old SQL CASE did.
+NEUTRAL_SENTIMENT = 0.0
+
+
+def construct_news_query(
+    symbols: List[str], min_timestamp: int, max_timestamp: int
+) -> tuple[str, tuple]:
+    """Build the query for every article linked to these companies in a window.
+
+    Fetched once and attached in pandas: joined in SQL, the ranked-news CTE had
+    no usable index and was rescanned per bar, which kept num_news pinned at 0.
 
     Args:
-        aggregation_interval: Aggregation level ('minute' or 'hour').
-        num_news: Number of most-recent news articles to include per row.
-        news_history_threshold: Maximum news age in seconds.
-        min_timestamp: Same lower bound the outer query applies — restricts the
-            CTE's own driving scan to the requested window instead of all history.
-        max_timestamp: Same upper bound the outer query applies.
-        symbols: Same symbol filter the outer query applies — restricts the CTE's
-            driving scan to the requested companies instead of every company.
+        symbols: Companies whose articles to fetch.
+        min_timestamp: Earliest article timestamp, already widened by the news
+            history threshold so the first bars can see older articles.
+        max_timestamp: Latest article timestamp.
 
     Returns:
-        A 4-tuple of (ctes, columns, joins, params).
+        (query, params) selecting NEWS_QUERY_COLUMNS.
     """
-    if num_news < 1:
-        return [], [], [], ()
+    placeholders = ",".join("?" * len(symbols))
+    query = f"""
+SELECT c.symbol, n.id AS news_id, ncl.sentiment, n.timestamp AS news_timestamp
+FROM NewsCompanyLink ncl
+JOIN News n ON n.id = ncl.news_id
+JOIN Company c ON c.id = ncl.company_id
+WHERE c.symbol IN ({placeholders}) AND n.timestamp BETWEEN ? AND ?
+"""
+    return query, (*symbols, min_timestamp, max_timestamp)
 
-    if aggregation_interval == "minute":
-        t_col = "t.timestamp"
-        table = "TradingData"
-    elif aggregation_interval == "hour":
-        t_col = "t.end"
-        table = "TradingDataAggregation"
-    else:
-        raise ValueError(f"Unsupported aggregation interval: {aggregation_interval}")
 
-    # The CTE is its own independently-scoped FROM {table} t — it does not
-    # inherit the outer query's company/time filters (SQLite can't push
-    # predicates through the ROW_NUMBER() window function). Without these,
-    # it joins News/NewsCompanyLink against the *entire* history for *every*
-    # company on every call, regardless of how narrow the actual request is
-    # (confirmed: this alone took a 26s query to 58 minutes at ~100 symbols /
-    # 14 days against 22M+ TradingDataAggregation rows). Mirroring the same
-    # bounds the outer query already applies keeps this CTE's driving scan
-    # limited to what's actually requested.
-    cte_joins = [
-        "JOIN NewsCompanyLink ncl ON t.company_id = ncl.company_id",
-        "JOIN News n ON ncl.news_id = n.id",
-    ]
-    cte_filters = [
-        f"n.timestamp <= {t_col}",
-        f"n.timestamp >= {t_col} - {news_history_threshold}",
-    ]
-    params: tuple = ()
-    if min_timestamp != 0:
-        cte_filters.append(f"{t_col} >= {min_timestamp}")
-    if max_timestamp > 0:
-        cte_filters.append(f"{t_col} <= {max_timestamp}")
-    if symbols:
-        placeholders = ",".join("?" * len(symbols))
-        cte_joins.append(
-            f"JOIN Company c2 ON t.company_id = c2.id AND c2.symbol IN ({placeholders})"
-        )
-        params = tuple(symbols)
+def attach_news_columns(
+    bars: pd.DataFrame, news: pd.DataFrame, num_news: int, news_history_threshold: int
+) -> pd.DataFrame:
+    """Add news{i}_id, news{i}_sentiment and news{i}_age for each bar's newest articles.
 
-    cte_joins_str = "\n    ".join(cte_joins)
-    cte = [
-        f"""
-    RankedNews AS (
-    SELECT
-        n.id AS news_id,
-        ncl.sentiment,
-        n.timestamp,
-        t.company_id,
-        {t_col} AS trade_ts,
-        ROW_NUMBER() OVER (PARTITION BY t.company_id, {t_col} ORDER BY n.timestamp DESC) AS rn
-    FROM {table} t
-    {cte_joins_str}
-    WHERE {' AND '.join(cte_filters)}
-    )"""
-    ]
-    columns = []
-    joins = []
-    for i in range(1, num_news + 1):
-        columns.append(f"n{i}.news_id AS news{i}_id")
-        columns.append(
-            f"CASE n{i}.sentiment "
-            f"WHEN 'positive' THEN 1.0 "
-            f"WHEN 'negative' THEN -1.0 "
-            f"ELSE 0.0 END AS news{i}_sentiment"
-        )
-        columns.append(f"{t_col} - n{i}.timestamp AS news{i}_age")
-        joins.append(
-            f"LEFT JOIN RankedNews n{i} ON t.company_id = n{i}.company_id"
-            f" AND {t_col} = n{i}.trade_ts AND n{i}.rn = {i}"
-        )
-    return cte, columns, joins, params
+    Article i is the i-th newest published at or before the bar's timestamp and
+    no more than news_history_threshold seconds before it.
+
+    Args:
+        bars: Frame with symbol and timestamp columns.
+        news: Frame with NEWS_QUERY_COLUMNS.
+        num_news: How many articles to attach per bar.
+        news_history_threshold: Oldest an article may be, in seconds.
+
+    Returns:
+        bars with 3 * num_news columns added, in its original row order.
+    """
+    # news_id breaks timestamp ties, so the slot order never depends on row order.
+    news = news.sort_values(["symbol", "news_timestamp", "news_id"]).reset_index(drop=True)
+    newest_rows = _find_newest_news_rows(bars, news)
+    bar_symbols = bars["symbol"].to_numpy()
+    bar_timestamps = bars["timestamp"].to_numpy(dtype=float)
+    columns = {}
+    for slot in range(1, num_news + 1):
+        rows = newest_rows - (slot - 1)
+        is_found = ~np.isnan(rows) & (rows >= 0)
+        safe_rows = np.where(is_found, rows, 0).astype(int)
+        picked = news.iloc[safe_rows] if len(news) else news.reindex(range(len(bars)))
+        age = bar_timestamps - picked["news_timestamp"].to_numpy(dtype=float)
+        is_found &= (picked["symbol"].to_numpy() == bar_symbols) & (age <= news_history_threshold)
+        columns[f"news{slot}_id"] = np.where(is_found, picked["news_id"].to_numpy(), None)
+        sentiment = picked["sentiment"].map(SENTIMENT_SCORES).fillna(NEUTRAL_SENTIMENT)
+        columns[f"news{slot}_sentiment"] = np.where(is_found, sentiment.to_numpy(), NEUTRAL_SENTIMENT)
+        columns[f"news{slot}_age"] = np.where(is_found, age, np.nan)
+    return bars.assign(**columns)
+
+
+def _find_newest_news_rows(bars: pd.DataFrame, news: pd.DataFrame) -> np.ndarray:
+    """Return, per bar, the row in news of its newest article so far (NaN if none).
+
+    news must be sorted by symbol then timestamp, so a symbol's older articles
+    sit in the rows just above its newest.
+    """
+    lookup = news[["symbol", "news_timestamp"]].assign(news_row=np.arange(len(news), dtype=float))
+    lookup["news_timestamp"] = lookup["news_timestamp"].astype("int64")
+    left = bars[["symbol", "timestamp"]].assign(bar_order=np.arange(len(bars)))
+    left["timestamp"] = left["timestamp"].astype("int64")
+    matched = pd.merge_asof(
+        left.sort_values("timestamp", kind="stable"),
+        lookup.sort_values("news_timestamp", kind="stable"),
+        left_on="timestamp", right_on="news_timestamp",
+        by="symbol", direction="backward",
+    )
+    return matched.sort_values("bar_order")["news_row"].to_numpy(dtype=float)
 
 
 # Below this many contributing members a scope's average is describing a handful

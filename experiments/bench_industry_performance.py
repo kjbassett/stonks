@@ -79,7 +79,7 @@ def main() -> None:
 
     shared = dict(
         min_timestamp=lo, max_timestamp=hi, max_window=MAX_WINDOW,
-        num_windows=NUM_WINDOWS, num_news=1, target_offset=24,
+        num_windows=NUM_WINDOWS, target_offset=24,
         include_after_hours=False,
     )
     with_context, params = construct_query("hour", **shared)
