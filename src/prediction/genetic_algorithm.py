@@ -31,6 +31,7 @@ from src.prediction.nn_model import (
 )
 from src.ml_diagnostics.checks import run_data_quality_checks
 from src.prediction.pipeline_components import (
+    keep_rows_with_news,
     clip_values,
     drop_near_zero,
     filter_out_missing_data,
@@ -432,10 +433,18 @@ def create_model_space(max_timestamp, min_timestamp):
         # text_input_dim is 0. News reaches 2.8% of hourly bars and the search
         # has zeroed this subnet twice.
         #
-        # Re-enabling it needs the join indexed first.
+        # Re-enabling it needs the join indexed first. Pinned to 1 anyway because
+        # require_news needs a news column; the join is the open blocker.
         "num_news": DiscreteOrdinal(
-            [0]  # [1]
+            [1]  # [0, 1]
         ),  # number of news articles previous to the current row to include
+        # PINNED-EARLY GENE. Train only on bars with an article inside
+        # news_history_threshold. At 24h that is 43% of watchlist bars; across
+        # all companies it was 2.8%, which is why news never registered. Pinned
+        # to True for one run to see if the network can use news at all.
+        "require_news": DiscreteOrdinal(
+            [True]  # [False, True]
+        ),
         # PINNED-EARLY GENE. Consumed by load_data, the very first gene, so its
         # value is part of every organism's DNA prefix. ezmt keys its result cache
         # on dna2str(), which stringifies the raw float, and ContinuousRange.sample()
@@ -718,6 +727,22 @@ def create_model_space(max_timestamp, min_timestamp):
                     "include_industry_context": True,
                 },
                 "outputs": ["structured_data", "embedding_lookup", "raw_price_data"],
+            },
+        },
+        {
+            "name": "keep_rows_with_news",
+            "train": {
+                "func": keep_rows_with_news,
+                "args": ["structured_data"],
+                "kwargs": {"is_news_required": "require_news"},
+                "outputs": "structured_data",
+            },
+            # The model never saw a bar without news, so it does not trade one.
+            "inference": {
+                "func": keep_rows_with_news,
+                "args": ["structured_data"],
+                "kwargs": {"is_news_required": "require_news"},
+                "outputs": "structured_data",
             },
         },
         {

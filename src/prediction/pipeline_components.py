@@ -186,6 +186,36 @@ def split_data(
     return dataframe.iloc[:n_train].copy(), dataframe.iloc[n_train:].copy()
 
 
+# Filled only when an article landed inside news_history_threshold before the
+# bar, so its presence is the "has news" test.
+NEWEST_NEWS_ID_COL = "news1_id"
+
+
+def keep_rows_with_news(
+    structured_data: pd.DataFrame, is_news_required: bool = False
+) -> pd.DataFrame:
+    """Keep only rows with an article inside news_history_threshold.
+
+    Args:
+        structured_data: The compiled frame from load_data.
+        is_news_required: When False, the frame is returned unchanged.
+
+    Returns:
+        structured_data, restricted to rows that have news when required.
+
+    Raises:
+        ValueError: When news is required but the frame has no news column,
+            i.e. load_data ran with num_news 0.
+    """
+    if not is_news_required:
+        return structured_data
+    if NEWEST_NEWS_ID_COL not in structured_data.columns:
+        raise ValueError("is_news_required needs num_news >= 1")
+    has_news = structured_data[NEWEST_NEWS_ID_COL].notna()
+    _log.info("Kept %d of %d rows with news", has_news.sum(), len(structured_data))
+    return structured_data[has_news]
+
+
 def drop_near_zero(
     structured_data: pd.DataFrame,
     target_col: str = "target",

@@ -12,6 +12,7 @@ import pandas as pd
 from src.prediction.pipeline_components import (
     NO_EMBEDDINGS,
     filter_out_missing_data,
+    keep_rows_with_news,
     load_data,
     load_embedding_lookup,
     save_embedding_lookup,
@@ -249,3 +250,62 @@ class TestThresholdZeroDropsEveryNullRow(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestKeepRowsWithNews(unittest.TestCase):
+    """Training on news-bearing rows only, so the news signal is not diluted."""
+
+    def make_frame(self, news_ids: list) -> pd.DataFrame:
+        return pd.DataFrame({
+            "symbol": ["AAA"] * len(news_ids),
+            "timestamp": range(len(news_ids)),
+            "news1_id": news_ids,
+        })
+
+    def test_keeps_only_rows_with_an_article(self):
+        # Arrange
+        frame = self.make_frame(["n1", None, "n3", np.nan])
+
+        # Act
+        kept = keep_rows_with_news(frame, is_news_required=True)
+
+        # Assert
+        self.assertEqual(kept["news1_id"].tolist(), ["n1", "n3"])
+
+    def test_returns_the_frame_unchanged_when_not_required(self):
+        # Arrange - no news column at all, as at num_news 0
+        frame = self.make_frame([None, None]).drop(columns="news1_id")
+
+        # Act
+        kept = keep_rows_with_news(frame, is_news_required=False)
+
+        # Assert
+        self.assertIs(kept, frame)
+
+    def test_a_frame_without_news_yields_no_rows(self):
+        # Arrange
+        frame = self.make_frame([None, None, None])
+
+        # Act
+        kept = keep_rows_with_news(frame, is_news_required=True)
+
+        # Assert
+        self.assertTrue(kept.empty)
+
+    def test_an_empty_frame_stays_empty(self):
+        # Arrange
+        frame = self.make_frame([])
+
+        # Act
+        kept = keep_rows_with_news(frame, is_news_required=True)
+
+        # Assert
+        self.assertTrue(kept.empty)
+
+    def test_requiring_news_without_news_columns_is_rejected(self):
+        # Arrange - invalid: silently keeping everything would hide a num_news 0 organism
+        frame = self.make_frame(["n1"]).drop(columns="news1_id")
+
+        # Act / Assert
+        with self.assertRaises(ValueError):
+            keep_rows_with_news(frame, is_news_required=True)
