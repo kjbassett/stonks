@@ -420,9 +420,6 @@ def create_model_space(max_timestamp, min_timestamp):
         # Was pinned to 0 because the SQL news join took most of a day per
         # pipeline. News is now attached in pandas: 2s on 180 days of the
         # watchlist. Pinned to 1 because require_news needs a news column.
-        #
-        # text_subnet_n_layers below decides whether the embeddings are used;
-        # at 0 NumericalModel drops them and only sentiment and age remain.
         "num_news": DiscreteOrdinal(
             [1]  # [0, 1]
         ),  # number of news articles previous to the current row to include
@@ -562,9 +559,9 @@ def create_model_space(max_timestamp, min_timestamp):
         # against the organism this was pinned from.
         "numeric_subnet_n_layers": DiscreteOrdinal([1, 2, 3]),
         "numeric_subnet_width_mult": DiscreteOrdinal([0.5, 1.0, 2.0]),
-        # Still pinned: news reaches 2.8% of hourly bars, and the search has
-        # already zeroed this subnet twice. It is not worth a branch.
-        "text_subnet_n_layers": DiscreteOrdinal([0]),  # [0, 1, 2, 3]
+        # Was pinned to 0 while news reached 2.8% of bars. Every row now has an
+        # article (require_news), so 0 is excluded: this run tests the text.
+        "text_subnet_n_layers": DiscreteOrdinal([1, 2]),  # [0, 1, 2, 3]
         "text_subnet_width_mult": DiscreteOrdinal([0.3]),
         # --- Post-trunk heads (0 layers = bare nn.Linear) ---
         # Both reopened. The uncertainty head had no capacity at all, which made
