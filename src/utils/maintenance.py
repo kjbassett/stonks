@@ -2,8 +2,9 @@
 
 import logging
 import time
+from dataclasses import dataclass
 from functools import partial
-from typing import Awaitable, Callable, Dict, List, Tuple
+from typing import Awaitable, Callable, Dict, List, Optional, Sequence, Tuple
 
 from src.data_access.dao_manager import dao_manager
 from src.utils.market_calendar import earliest_market_time
@@ -55,14 +56,34 @@ async def analyze_db() -> None:
     await dao_manager.db.execute_query("ANALYZE", query_type="INSERT")
 
 
-def _ordered_steps(backup_path: str) -> List[Tuple[str, Callable[[], Awaitable]]]:
+@dataclass(frozen=True)
+class MaintenanceOptions:
+    """Arguments wired through to the individual steps.
+
+    Attributes:
+        backup_path: Directory the backup step writes into.
+        lookback_hours: How far back the three aggregation steps rebuild. 0 = all time.
+        companies: Comma-separated symbols, "watchlist", or empty for all. Limits
+            the fills and the hourly aggregation; the cross-sectional tables
+            always see every company.
+        split_since_days: Day offset to look for splits from, e.g. -730. 0 resumes
+            from the latest split already recorded.
+    """
+
+    backup_path: str = DEFAULT_BACKUP_PATH
+    lookback_hours: int = 0
+    companies: str = ""
+    split_since_days: int = 0
+
+
+def _ordered_steps(options: MaintenanceOptions) -> List[Tuple[str, Callable[[], Awaitable]]]:
     """Every maintenance step, in the order they have to run.
 
     Imported here rather than at module scope: webrock scans this file for
     plugins at start-up, and the data sources pull in API clients.
 
     Args:
-        backup_path: Directory the backup step writes into.
+        options: Arguments bound into the steps that take them.
 
     Returns:
         (label, zero-argument coroutine function) pairs.
@@ -77,46 +98,75 @@ def _ordered_steps(backup_path: str) -> List[Tuple[str, Callable[[], Awaitable]]
     from src.data_sources.watchlist import compute_watchlist
     from src.utils.market_calendar import update_market_calendar
 
+    lookback = {"lookback_hours": options.lookback_hours}
     return [
         # Session boundaries first: every derived table below reads them.
         ("market calendar", update_market_calendar),
         # Before the fills, so a split's stale prices are cleared rather than
         # refetched around.
-        ("split adjustments", sync_split_adjustments),
+        ("split adjustments", partial(sync_split_adjustments, options.split_since_days)),
         # Before the fills too, so expired rows are not filled and then deleted.
         ("clean old data", clean_data),
-        ("fill trading data", fill_missing_trading_data),
-        ("fill news", fill_missing_news),
+        ("fill trading data", partial(fill_missing_trading_data, options.companies)),
+        ("fill news", partial(fill_missing_news, options.companies)),
         ("news embeddings", compute_news_embeddings),
         # Reads TradingData; the two derived tables below read its output.
-        ("hourly aggregations", update_hourly_aggregations),
+        ("hourly aggregations",
+         partial(update_hourly_aggregations, options.companies, **lookback)),
         # Reads the aggregations, and decides both what gets streamed and what
         # the model trains on, so it has to be rebuilt before either.
         ("watchlist", compute_watchlist),
-        ("industry performance", update_industry_performance),
-        ("company bar metrics", update_company_bar_metrics),
+        ("industry performance", partial(update_industry_performance, **lookback)),
+        ("company bar metrics", partial(update_company_bar_metrics, **lookback)),
         ("analyze", analyze_db),
         ("optimize", optimize_db),
         # Last: it closes and reopens the connection, and the backup should
         # contain everything above.
-        ("backup", partial(backup_db, backup_path)),
+        ("backup", partial(backup_db, options.backup_path)),
     ]
 
 
-async def run_maintenance(backup_path: str = DEFAULT_BACKUP_PATH) -> Dict[str, str]:
-    """Run every maintenance step in order.
+def _select_steps(
+    steps: List[Tuple[str, Callable[[], Awaitable]]], labels: Optional[Sequence[str]]
+) -> List[Tuple[str, Callable[[], Awaitable]]]:
+    """Keep only the steps named in labels, still in run order.
+
+    Args:
+        steps: The full ordered sequence.
+        labels: Step labels to keep. None keeps every step.
+
+    Returns:
+        The selected steps.
+
+    Raises:
+        ValueError: If a label names no step. Checked before anything runs.
+    """
+    if labels is None:
+        return steps
+    unknown = set(labels) - {label for label, _step in steps}
+    if unknown:
+        raise ValueError(f"Unknown maintenance steps: {sorted(unknown)}")
+    return [(label, step) for label, step in steps if label in labels]
+
+
+async def run_maintenance(
+    steps: Optional[Sequence[str]] = None,
+    options: MaintenanceOptions = MaintenanceOptions(),
+) -> Dict[str, str]:
+    """Run the selected maintenance steps in order.
 
     A failing step is logged and recorded, and the run continues: every step is
     idempotent, and stopping would skip the backup.
 
     Args:
-        backup_path: Directory the backup step writes into.
+        steps: Labels of the steps to run, in any order. None runs every step.
+        options: Arguments wired through to the steps.
 
     Returns:
         Step label to "ok in Ns" or "failed: <error>".
     """
     results: Dict[str, str] = {}
-    for label, step in _ordered_steps(backup_path):
+    for label, step in _select_steps(_ordered_steps(options), steps):
         await wait_while_paused()
         if is_stop_requested():
             _log.warning("Stop requested; skipping the remaining steps.")
@@ -135,16 +185,31 @@ async def run_maintenance(backup_path: str = DEFAULT_BACKUP_PATH) -> Dict[str, s
 
 
 @plugin(backup_path={"ui_element": "textbox", "default": DEFAULT_BACKUP_PATH})
-async def run_all_maintenance(backup_path: str = DEFAULT_BACKUP_PATH) -> Dict[str, str]:
-    """Run the full maintenance sequence.
+async def run_all_maintenance(
+    steps: str = "",
+    backup_path: str = DEFAULT_BACKUP_PATH,
+    lookback_hours: int = 0,
+    companies: str = "",
+    split_since_days: int = 0,
+) -> Dict[str, str]:
+    """Run the maintenance sequence, or the chosen part of it.
 
     Args:
+        steps: Comma-separated step labels, e.g. "hourly aggregations, backup".
+            Empty runs every step.
         backup_path: Directory the backup step writes into.
+        lookback_hours: How far back the aggregation steps rebuild. 0 = all time.
+        companies: Symbols, "watchlist", or empty for all; limits the fills and
+            the hourly aggregation.
+        split_since_days: Day offset to look for splits from, e.g. -730. 0 resumes
+            from the latest split already recorded.
 
     Returns:
         Step label to outcome.
     """
-    return await run_maintenance(backup_path)
+    labels = [label.strip() for label in steps.split(",") if label.strip()] or None
+    options = MaintenanceOptions(backup_path, lookback_hours, companies, split_since_days)
+    return await run_maintenance(labels, options)
 
 
 async def _main() -> None:

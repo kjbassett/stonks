@@ -23,16 +23,25 @@ import logging
 
 from experiments.run_news_only import launch
 from src.data_access.dao_manager import dao_manager
-from src.utils.maintenance import run_maintenance
+from src.utils.maintenance import MaintenanceOptions, run_maintenance
 
 _log = logging.getLogger("run_maintenance_then_search")
+
+# Resumes after the fills, which finished on 2026-11-27. The data had stopped at
+# 2026-09-18, so 2400 hours (100 days) covers every new bar with margin; all time
+# re-aggregated two years and ran at ~27 hours for the hourly step alone.
+STEPS = [
+    "hourly aggregations", "watchlist", "industry performance",
+    "company bar metrics", "analyze", "optimize", "backup",
+]
+OPTIONS = MaintenanceOptions(lookback_hours=2400)
 
 
 async def main() -> None:
     """Run maintenance, report it, then search."""
     await dao_manager.initialize()
     try:
-        results = await run_maintenance()
+        results = await run_maintenance(STEPS, OPTIONS)
         for label, outcome in results.items():
             print(f"{label:22s} {outcome}", flush=True)
         failed = [label for label, outcome in results.items()
