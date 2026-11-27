@@ -28,7 +28,7 @@ from src.prediction.genetic_algorithm import run_genetic_algorithm
 from experiments.run_costs_and_honest_clock import require_context
 
 WINDOW_DAYS = 180
-POP_SIZE = 32
+POP_SIZE = 16
 GENERATIONS = 2
 RUN_NAME = "news_only_180d"
 
