@@ -21,7 +21,7 @@ use_project_root()
 import asyncio
 import logging
 
-from experiments.run_wide_search import launch
+from experiments.run_news_only import launch
 from src.data_access.dao_manager import dao_manager
 from src.utils.maintenance import run_maintenance
 

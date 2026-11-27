@@ -33,28 +33,33 @@ GENERATIONS = 2
 RUN_NAME = "news_only_180d"
 
 
+async def launch() -> None:
+    """Run the search. Assumes dao_manager is already initialised."""
+    await require_context(WINDOW_DAYS)
+    await run_genetic_algorithm(
+        run_name=RUN_NAME,
+        min_timestamp=-WINDOW_DAYS * 24 * 60 * 60,
+        max_timestamp=0,
+        log_states="false",
+        organisms_dir="H:/organisms",
+        save_organisms="best",
+        cleanup_temp=True,
+        pop_size=POP_SIZE,
+        generations=GENERATIONS,
+        notes=(
+            f"{WINDOW_DAYS}-day window, news-only rows (require_news), "
+            "num_news 1, text subnet [1, 2], MSE/val-loss selection, thin "
+            "bars kept in sequences, context tables rebuilt. "
+            f"{POP_SIZE} organisms, {GENERATIONS} generations."
+        ),
+    )
+
+
 async def main() -> None:
     """Stand up the DAOs, run the search, and close cleanly."""
     await dao_manager.initialize()
     try:
-        await require_context(WINDOW_DAYS)
-        await run_genetic_algorithm(
-            run_name=RUN_NAME,
-            min_timestamp=-WINDOW_DAYS * 24 * 60 * 60,
-            max_timestamp=0,
-            log_states="false",
-            organisms_dir="H:/organisms",
-            save_organisms="best",
-            cleanup_temp=True,
-            pop_size=POP_SIZE,
-            generations=GENERATIONS,
-            notes=(
-                f"{WINDOW_DAYS}-day window, news-only rows (require_news), "
-                "num_news 1, text subnet [1, 2], MSE/val-loss selection, thin "
-                "bars kept in sequences, context tables rebuilt. "
-                f"{POP_SIZE} organisms, {GENERATIONS} generations."
-            ),
-        )
+        await launch()
     finally:
         await dao_manager.db.close()
 
