@@ -24,6 +24,7 @@ import math
 from typing import Tuple
 
 from src.data_access.base_dao import BaseDAO
+from src.data_access.DataCompiler import MAX_THIN_BAR_MINUTES
 from src.data_access.db.async_database import AsyncDatabase
 
 _log = logging.getLogger("data_access.industry_performance")
@@ -259,6 +260,7 @@ def build_member_returns_cte() -> str:
             t.hour,
             i.office_id,
             t.cv_close,
+            t.row_count,
             {", ".join(columns)}
         FROM TradingDataAggregation t
         JOIN Company c ON t.company_id = c.id
@@ -269,7 +271,6 @@ def build_member_returns_cte() -> str:
             AND c.enabled = 1
             AND e.active IS NOT 0
             AND tt.enabled IS NOT 0
-            AND t.row_count > 5
             AND t.close > 0
             AND t.end >= ?
             AND t.end <= ?
@@ -316,17 +317,22 @@ def build_update_query(start: int, end: int) -> Tuple[str, tuple]:
     updates = ", ".join(f"{col} = excluded.{col}" for col in value_column_names())
     query = f"""
     WITH {build_member_returns_cte()},
+    -- Thin bars leave the averages here, after the LAGs, so a member's lag
+    -- steps onto its previous bar rather than over it.
+    ActiveMembers AS (
+        SELECT * FROM MemberReturns WHERE row_count > {MAX_THIN_BAR_MINUTES}
+    ),
     Scoped AS (
         SELECT
             date, hour, '{SCOPE_MARKET}' AS scope, {MARKET_SCOPE_ID} AS scope_id,
             {aggregates}
-        FROM MemberReturns
+        FROM ActiveMembers
         GROUP BY date, hour
         UNION ALL
         SELECT
             date, hour, '{SCOPE_OFFICE}', office_id,
             {aggregates}
-        FROM MemberReturns
+        FROM ActiveMembers
         GROUP BY date, hour, office_id
     )
     INSERT INTO IndustryPerformance (
@@ -340,6 +346,6 @@ def build_update_query(start: int, end: int) -> Tuple[str, tuple]:
     WHERE date >= DATE(?, 'unixepoch')
     ON CONFLICT (date, hour, scope, scope_id) DO UPDATE SET {updates}
     """
-    # Three placeholders: MemberReturns is declared once and referenced twice, so
-    # its two bounds bind once, plus the write-window floor.
+    # Three placeholders: MemberReturns is declared once, so its two bounds bind
+    # once, plus the write-window floor.
     return query, (start - LAG_BUFFER_SECONDS, end, start)

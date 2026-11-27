@@ -6,8 +6,10 @@ database, so these stay fast and run anywhere.
 
 import math
 import re
+import sqlite3
 import unittest
 
+from src.data_access.DataCompiler import MAX_THIN_BAR_MINUTES
 from src.data_access.IndustryPerformance import (
     LAG_BUFFER_SECONDS,
     SPLIT_CLEAR_DAYS_AFTER,
@@ -134,7 +136,6 @@ class TestMemberReturnsCte(unittest.TestCase):
             "c.enabled = 1",
             "e.active IS NOT 0",
             "tt.enabled IS NOT 0",
-            "t.row_count > 5",
             "t.interval = 'hour'",
         ):
             with self.subTest(clause=clause):
@@ -217,6 +218,76 @@ class TestUpdateQuery(unittest.TestCase):
         ]:
             with self.subTest(column=col):
                 self.assertIn(f"{col} = excluded.{col}", self.sql)
+
+
+# 2026-01-05 14:00 UTC; consecutive bars an hour apart, well inside every cap.
+FIXTURE_FIRST_END = 1767621600
+HOUR = 3600
+TRADED_MINUTES = 60
+
+
+class TestThinBarsAgainstRealRows(unittest.TestCase):
+    """Executed: a thin bar leaves the averages but stays in each lag's path."""
+
+    def setUp(self):
+        self.con = sqlite3.connect(":memory:")
+        self.addCleanup(self.con.close)
+        self.con.executescript(
+            _CREATE_TABLE + ";"
+            "CREATE TABLE TradingDataAggregation (company_id INTEGER,"
+            " interval TEXT, date DATE, hour INTEGER, end INTEGER, close REAL,"
+            " cv_close REAL, row_count INTEGER);"
+            "CREATE TABLE Company (id INTEGER, industry_id INTEGER,"
+            " ticker_type_id TEXT, primary_exchange TEXT, enabled BIT);"
+            "CREATE TABLE Exchange (market_id TEXT, active BIT);"
+            "CREATE TABLE TickerType (id TEXT, enabled BIT);"
+            "CREATE TABLE Industry (id INTEGER, office_id INTEGER);"
+            "INSERT INTO Company VALUES (1, 1, 'CS', 'XNAS', 1);"
+            "INSERT INTO Exchange VALUES ('XNAS', 1);"
+            "INSERT INTO TickerType VALUES ('CS', 1);"
+            "INSERT INTO Industry VALUES (1, 1);"
+        )
+
+    def run_update(self, bars):
+        """Insert (close, row_count) bars an hour apart and rebuild over them."""
+        for i, (close, row_count) in enumerate(bars):
+            end = FIXTURE_FIRST_END + i * HOUR
+            self.con.execute(
+                "INSERT INTO TradingDataAggregation VALUES"
+                " (1, 'hour', '2026-01-05', ?, ?, ?, 0.01, ?)",
+                (14 + i, end, close, row_count),
+            )
+        query, params = build_update_query(FIXTURE_FIRST_END, end)
+        self.con.execute(query, params)
+        return dict(self.con.execute(
+            "SELECT hour, avg_close_ratio_lag_1 FROM IndustryPerformance"
+            f" WHERE scope = '{SCOPE_MARKET}'"
+        ).fetchall())
+
+    def test_the_lag_steps_onto_a_thin_bar(self):
+        # Arrange - skipping the thin 110 bar would read 121 / 100.
+        bars = [(100.0, TRADED_MINUTES), (110.0, MAX_THIN_BAR_MINUTES),
+                (121.0, TRADED_MINUTES)]
+        # Act
+        lag_1_by_hour = self.run_update(bars)
+        # Assert
+        self.assertAlmostEqual(lag_1_by_hour[16], 1.1)
+
+    def test_a_thin_bar_is_not_averaged(self):
+        # Arrange
+        bars = [(100.0, TRADED_MINUTES), (110.0, MAX_THIN_BAR_MINUTES)]
+        # Act
+        lag_1_by_hour = self.run_update(bars)
+        # Assert - its hour has no members, so no row
+        self.assertNotIn(15, lag_1_by_hour)
+
+    def test_one_minute_above_the_limit_is_averaged(self):
+        # Arrange - edge case: the boundary itself.
+        bars = [(100.0, TRADED_MINUTES), (110.0, MAX_THIN_BAR_MINUTES + 1)]
+        # Act
+        lag_1_by_hour = self.run_update(bars)
+        # Assert
+        self.assertAlmostEqual(lag_1_by_hour[15], 1.1)
 
 
 class TestCleanData(unittest.IsolatedAsyncioTestCase):

@@ -36,6 +36,7 @@ import pandas as pd
 from src.data_access.base_dao import BaseDAO
 from src.data_access.db.async_database import AsyncDatabase
 from src.data_access.DataCompiler import (
+    MAX_THIN_BAR_MINUTES,
     RISK_ADJUSTED_OFFSETS,
     SESSION_BARS_CTE,
     SESSION_BARS_TABLE,
@@ -120,7 +121,8 @@ CREATE TABLE IF NOT EXISTS CompanyBarMetrics (
 # Session bars only, and drawn through the same CTE the training query uses.
 # Imported rather than restated: if the two definitions of "a tradeable bar"
 # ever drifted apart, the target and its own volatility divisor would be
-# measured over different sequences and nothing would report an error.
+# measured over different sequences and nothing would report an error. Thin
+# bars stay in for the same reason: the training query's targets step onto them.
 _READ_BARS = f"""
 WITH {SESSION_BARS_CTE}
 SELECT t.company_id, t.date, t.hour, t.end,
@@ -132,7 +134,6 @@ LEFT JOIN TickerType tt ON c.ticker_type_id = tt.id
 WHERE c.enabled = 1
   AND e.active IS NOT 0
   AND tt.enabled IS NOT 0
-  AND t.row_count > 5
   AND t.close > 0
   AND t.high >= t.low
   AND t.end >= ?

@@ -13,6 +13,7 @@ import numpy as np
 import pandas as pd
 
 from src.data_access.CompanyBarMetrics import (
+    _READ_BARS,
     MIN_RETURN_STD,
     SPREAD_AVERAGE_BARS,
     SPREAD_MIN_OBSERVATIONS,
@@ -29,6 +30,8 @@ from src.data_access.CompanyBarMetrics import (
     value_column_names,
     volume_to_hour_of_day_median,
 )
+from src.data_access.DataCompiler import MAX_THIN_BAR_MINUTES
+from tests.unit.data_access.DataCompiler_test import _build_fixture_db
 
 HOUR = 3600
 
@@ -328,6 +331,52 @@ class TestBuildMetrics(unittest.TestCase):
         bars = make_bars([100.0 + i for i in range(10)])
         metrics = CompanyBarMetrics.build_metrics(bars, bars["end"].iloc[-1] + HOUR)
         self.assertTrue(metrics.empty)
+
+
+class TestThinBarsAgainstRealRows(unittest.TestCase):
+    """Executed: thin bars stay in the sequence the shifts and windows run over.
+
+    The fixture's session closes are 100/110/120, then 200/210/220.
+    """
+
+    def setUp(self):
+        self.con = _build_fixture_db()
+        self.addCleanup(self.con.close)
+
+    def read_metrics(self):
+        bars = pd.read_sql(_READ_BARS, self.con, params=[0, 2**31])
+        return bars, CompanyBarMetrics.build_metrics(bars, 0)
+
+    def thin_out(self, close):
+        self.con.execute(
+            "UPDATE TradingDataAggregation SET row_count = ? WHERE close = ?",
+            (MAX_THIN_BAR_MINUTES, close),
+        )
+
+    def test_a_thin_bar_is_read(self):
+        # Arrange
+        self.thin_out(110.0)
+        # Act
+        bars, _ = self.read_metrics()
+        # Assert
+        self.assertIn(110.0, bars["close"].tolist())
+
+    def test_the_overnight_gap_steps_onto_a_thin_close(self):
+        # Arrange - skipping the thin 120 bar would read 200 / 110.
+        self.thin_out(120.0)
+        # Act
+        bars, metrics = self.read_metrics()
+        # Assert
+        gap = metrics["overnight_gap_pct"][bars["close"] == 200.0].iloc[0]
+        self.assertAlmostEqual(gap, 200.0 / 120.0 - 1.0)
+
+    def test_after_hours_bars_are_still_not_read(self):
+        # Arrange - edge case: thin bars came back, after-hours ones must not.
+        self.thin_out(110.0)
+        # Act
+        bars, _ = self.read_metrics()
+        # Assert
+        self.assertEqual(len(bars), 6)
 
 
 if __name__ == "__main__":
