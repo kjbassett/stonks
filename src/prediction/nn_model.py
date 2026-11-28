@@ -11,7 +11,7 @@ import pandas as pd
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.utils.data import DataLoader
+from torch.utils.data import DataLoader, Dataset
 from tqdm import tqdm
 
 from src.ml_diagnostics.checks import (
@@ -147,7 +147,7 @@ class _ResidualBlock(nn.Module):
     blocks does not compound the drop probability along the residual stream.
     """
 
-    def __init__(self, dim: int, dropout_rate: float, activation=nn.ReLU) -> None:
+    def __init__(self, dim: int, dropout_rate: float, activation: type[nn.Module] = nn.ReLU) -> None:
         """Initialise the block.
 
         Args:
@@ -177,7 +177,7 @@ def _build_mlp(
     in_dim: int,
     hidden_layers: list,
     out_dim: int = None,
-    activation=nn.ReLU,
+    activation: type[nn.Module] = nn.ReLU,
     dropout_rate: float = 0.0,
 ) -> nn.Module:
     """Build a residual MLP, with two distinct "empty" behaviors depending on role.
@@ -349,7 +349,8 @@ class NumericalModel(nn.Module):
             nn.init.zeros_(output_layer.weight)
             nn.init.zeros_(output_layer.bias)
 
-    def forward(self, x):
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Predict a mean and a positive variance for each row of x."""
         h = self.numeric_subnet(x[:, : self.numeric_dim])
         if self.text_input_dim > 0:
             h = torch.cat([h, self.text_subnet(x[:, self.numeric_dim :])], dim=1)
@@ -486,13 +487,13 @@ def selection_value(
 
 # --- Training loop for numerical-only model ---
 async def train_numerical_model(
-    model,
-    train_loader,
-    test_loader,
-    device,
-    epochs,
-    optimizer,
-    loss_fn,
+    model: "NumericalModel",
+    train_loader: DataLoader,
+    test_loader: DataLoader,
+    device: torch.device,
+    epochs: int,
+    optimizer: torch.optim.Optimizer,
+    loss_fn: Callable,
     batches_before_validation: int | None = None,
     patience: int = 10,
     val_batches: int | None = None,
@@ -500,7 +501,29 @@ async def train_numerical_model(
     pause_check: Optional[Callable] = wait_while_paused,
     loss_label: str = "NLL",
     early_stopping_metric: str = SELECT_ON_VALIDATION_LOSS,
-):
+) -> tuple:
+    """Train with periodic validation and early stopping; keep the best checkpoint.
+
+    Args:
+        model: NumericalModel to train, in place.
+        train_loader: Training batches.
+        test_loader: Validation batches.
+        device: Where to train.
+        epochs: Most epochs to run.
+        optimizer: Optimizer over model's parameters.
+        loss_fn: Loss on (mu, y, var).
+        batches_before_validation: Validate this often. None = once per epoch.
+        patience: Validations without improvement before stopping.
+        val_batches: Validation batches per check. None = all.
+        val_smoothing_window: Validations averaged when judging improvement.
+        pause_check: Awaited each batch, to honour a pause.
+        loss_label: Name of the loss in logs.
+        early_stopping_metric: Which validation metric picks the checkpoint.
+
+    Returns:
+        (state_dict, optimizer_state_dict, epoch, smoothed_loss, predictions,
+        train_loss_history, val_loss_history) for the best checkpoint.
+    """
     # Validate once per epoch by default; caller can override to a fixed interval.
     if batches_before_validation is None:
         batches_before_validation = len(train_loader)
@@ -685,7 +708,7 @@ def create_model(
     """
     numeric_dim = structured_input_dim - text_input_dim
 
-    def _width(n_layers, mult, reference_dim):
+    def _width(n_layers: int, mult: float, reference_dim: int) -> int:
         return max(1, round(mult * reference_dim)) if n_layers and reference_dim > 0 else 0
 
     numeric_width = _width(numeric_subnet_n_layers, numeric_subnet_width_mult, numeric_dim)
@@ -709,12 +732,12 @@ def create_model(
 
 async def train_model(
     model: NumericalModel,
-    train_dataset,
-    test_dataset,
+    train_dataset: Dataset,
+    test_dataset: Dataset,
     batch_size: int = 32,
     epochs: int = 10,
     lr: float = 1e-4,
-    patience=10,
+    patience: int = 10,
     batches_before_validation: int | None = None,
     negative_pair_weight: float = 1.0,
     false_positive_weight: float = 1.0,
@@ -891,7 +914,13 @@ def load_model(
     return model, optimizer, epoch
 
 
-def infer(model, dataset):
+def infer(model: "NumericalModel", dataset: Dataset) -> pd.DataFrame:
+    """Predict every row of dataset.
+
+    Returns:
+        One row per input: symbol, timestamp, target (NaN in live inference),
+        prediction, variance and close.
+    """
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     model = model.to(device)
     model.eval()

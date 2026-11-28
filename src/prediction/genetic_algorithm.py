@@ -15,7 +15,10 @@ from src.data_access.DataCompiler import (
     TARGET_TYPES,
 )
 from ezmt.organism import dna2str
-from typing import Union
+from typing import TYPE_CHECKING, Tuple, Union
+
+if TYPE_CHECKING:
+    from ezmt.organism import Organism
 
 _log = logging.getLogger("prediction.genetic_algorithm")
 
@@ -132,7 +135,24 @@ async def run_genetic_algorithm(
     pop_size: int = POPULATION_SIZE,
     generations: int = GENERATIONS,
     cleanup_temp: bool = False,
-):
+) -> int:
+    """Search the model space with the genetic algorithm and record the run.
+
+    Args:
+        run_name: Name the organisms are saved under.
+        min_timestamp: Earliest bar; negative is relative to now.
+        max_timestamp: Latest bar; negative is relative to now, 0 is now.
+        log_states: "true", "false", or comma-separated gene indices to log.
+        organisms_dir: Root folder for saved organisms.
+        notes: Free text stored with the run.
+        save_organisms: "all", "best" or "none".
+        pop_size: Organisms per generation.
+        generations: Generations to run.
+        cleanup_temp: Delete the sequential-run temp folder afterwards.
+
+    Returns:
+        The TrainingRun row id.
+    """
     # define possible choices for all hyperparameters
     model_space, hyperparam_space, save_load_funcs = create_model_space(
         max_timestamp, min_timestamp
@@ -195,7 +215,22 @@ async def run_short_genetic_algorithm(
     max_timestamp: int = 0,
     organisms_dir: str = "H:/organisms",
     notes: str = None,
-):
+) -> None:
+    """Retrain one saved organism, optionally from a gene onward or with new DNA.
+
+    Args:
+        source_name: Saved organism's name.
+        source_version: Its version, or "latest".
+        start_after_gene_index: Resume from the state saved after this gene.
+        new_name: Name for the retrained copy. None keeps the source's.
+        new_version: Version for the copy. None generates one.
+        log_states: "true", "false", or comma-separated gene indices to log.
+        recreate_dna: Draw fresh DNA and hyperparameters from the model space.
+        min_timestamp: Earliest bar; negative is relative to now.
+        max_timestamp: Latest bar; negative is relative to now, 0 is now.
+        organisms_dir: Root folder for saved organisms.
+        notes: Free text stored with the run.
+    """
     from ezmt.organism import Organism
     if isinstance(start_after_gene_index, str) and start_after_gene_index.isnumeric():
         start_after_gene_index = int(start_after_gene_index)
@@ -262,7 +297,7 @@ async def backfill_model_version(
     return await record_single_organism(model, notes)
 
 
-def build_single_organism_summary(model, fitness: float | None = None) -> dict:
+def build_single_organism_summary(model: "Organism", fitness: float | None = None) -> dict:
     """Shape one organism as a run summary, so it records like any other.
 
     run_short_genetic_algorithm and the backfill train a single organism outside
@@ -301,7 +336,7 @@ def build_single_organism_summary(model, fitness: float | None = None) -> dict:
     }
 
 
-async def record_single_organism(model, notes: str = None) -> int:
+async def record_single_organism(model: "Organism", notes: str = None) -> int:
     """Save a one-organism run and attach its metrics.
 
     Args:
@@ -318,7 +353,7 @@ async def record_single_organism(model, notes: str = None) -> int:
     return ids["winner_model_id"]
 
 
-async def attach_winner_metrics(model, model_id: int) -> None:
+async def attach_winner_metrics(model: "Organism", model_id: int) -> None:
     """Store the winning organism's data quality and performance metrics.
 
     Separate from recording the population because only the winner is loaded
@@ -358,7 +393,7 @@ async def attach_winner_metrics(model, model_id: int) -> None:
     )
 
 
-def save_figure(folder, key, fig):
+def save_figure(folder: str, key: str, fig: Union[plt.Figure, str]) -> str:
     """Write a figure into an organism's folder, or copy one already written.
 
     Must accept a path as well as a Figure. Sequential runs spill the state to
@@ -387,7 +422,16 @@ def save_figure(folder, key, fig):
     return path
 
 
-def create_model_space(max_timestamp, min_timestamp):
+def create_model_space(max_timestamp: int, min_timestamp: int) -> Tuple[list, dict, dict]:
+    """The pipeline the GA searches: genes, hyperparameter ranges and save/load functions.
+
+    Args:
+        max_timestamp: Latest bar; negative is relative to now, 0 is now.
+        min_timestamp: Earliest bar; negative is relative to now.
+
+    Returns:
+        (model_space, hyperparam_space, save_load_funcs) for ModelTuner.
+    """
     hyperparam_space = {
         # Everything from create/load_model onward forks after the data
         # pipeline, so opening these costs no extra preprocessing -- the run

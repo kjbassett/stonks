@@ -141,7 +141,7 @@ PRICE_SNAPSHOT_COLS = ["symbol", "timestamp", "close"]
 SPREAD_COL = "spread_pct_est"
 
 
-def snapshot_price_data(structured_data):
+def snapshot_price_data(structured_data: pd.DataFrame) -> pd.DataFrame:
     """Take the columns the broker trades on, before preprocessing alters them.
 
     Snapshotted rather than derived later because clip_values winsorises the
@@ -240,8 +240,23 @@ def drop_near_zero(
 
 
 def filter_out_missing_data(
-    structured_data, missing_data_threshold, ignore_cols=None, no_tolerance_cols=None
-):
+    structured_data: pd.DataFrame,
+    missing_data_threshold: float,
+    ignore_cols: Optional[List[str]] = None,
+    no_tolerance_cols: Optional[List[str]] = None,
+) -> pd.DataFrame:
+    """Drop rows missing too many values, or any value in a strict column.
+
+    Args:
+        structured_data: The compiled frame.
+        missing_data_threshold: Drop a row missing more than this fraction of
+            its columns.
+        ignore_cols: Columns left out of that fraction. Absent ones are skipped.
+        no_tolerance_cols: Columns where any missing value drops the row.
+
+    Returns:
+        The filtered frame.
+    """
     ignore_cols = format_ignore_cols(ignore_cols)
     no_tolerance_cols = format_ignore_cols(no_tolerance_cols)
 
@@ -321,14 +336,14 @@ def clip_values(
 
 
 def scale_data(
-    dataframe,
-    test_df=None,
-    means=None,
-    stds=None,
-    ignore_cols=None,
-    target_col="target",
-    target_transform="asinh",
-):
+    dataframe: pd.DataFrame,
+    test_df: Optional[pd.DataFrame] = None,
+    means: Optional[Dict[str, float]] = None,
+    stds: Optional[Dict[str, float]] = None,
+    ignore_cols: Optional[List[str]] = None,
+    target_col: str = "target",
+    target_transform: Optional[str] = "asinh",
+) -> tuple:
     """Standardize numeric columns of ``dataframe``, optionally applying the same
     transform to ``test_df`` using statistics fit only on ``dataframe``.
 
@@ -359,7 +374,7 @@ def scale_data(
     if stds is None:
         stds = dataframe[numeric_cols].std().replace(0, 1e-8).to_dict()
 
-    def _apply(df):
+    def _apply(df: pd.DataFrame) -> pd.DataFrame:
         cols = df.select_dtypes(include=[np.number]).columns.difference(ignore_cols)
         _means = {k: v for k, v in means.items() if k in cols}
         _stds = {k: v for k, v in stds.items() if k in cols}
@@ -378,12 +393,24 @@ def scale_data(
 
 
 def unscale_data(
-    predictions,
-    means,
-    stds,
-    target_col="target",
-    target_transform="asinh"
-):
+    predictions: pd.DataFrame,
+    means: Dict[str, float],
+    stds: Dict[str, float],
+    target_col: str = "target",
+    target_transform: Optional[str] = "asinh",
+) -> pd.DataFrame:
+    """Undo scale_data on predictions, keeping the scaled values as standardized_* columns.
+
+    Args:
+        predictions: Output of infer.
+        means: Column means from scale_data.
+        stds: Column stds from scale_data.
+        target_col: Unused; the target is always "target".
+        target_transform: The transform scale_data applied, to invert.
+
+    Returns:
+        predictions, in place, in original units.
+    """
     mean, std = means["target"], stds["target"]  # scaling factors
 
     # store standardized values other colums for reference
@@ -446,7 +473,7 @@ def one_hot_encode(
     encoder: OneHotEncoder | None = None,
     ignore_cols: list = None,
     max_categories: int = None,
-):
+) -> tuple:
     """Fit and transform ``dataframe`` using one-hot encoding, optionally applying
     the same fitted encoder to ``test_df``.
 
@@ -500,9 +527,9 @@ def _apply_imputer(dataframe: pd.DataFrame, imputer: MissForest, ignore_cols: li
 def impute(
     dataframe: pd.DataFrame,
     test_df: pd.DataFrame | None = None,
-    imputer=None,
-    ignore_cols=None,
-):
+    imputer: Optional[MissForest] = None,
+    ignore_cols: Optional[List[str]] = None,
+) -> tuple:
     """Impute missing values in ``dataframe``, optionally applying the same fitted
     imputer to ``test_df``.
 
@@ -538,12 +565,6 @@ def impute(
         test_df = _apply_imputer(test_df, imputer, ignore_cols)
 
     return dataframe, test_df, imputer
-
-
-def save_data(structured_data, news_data, suffix=""):
-    structured_data.to_csv(f"structured_data{suffix}.csv", index=False)
-    if news_data is not None:
-        news_data.to_csv("news_data{suffix}.csv", index=False)
 
 
 def get_num_x_columns(
@@ -606,7 +627,8 @@ def get_text_input_dim(
     return 0
 
 
-def format_ignore_cols(ignore_cols):
+def format_ignore_cols(ignore_cols: object) -> list:
+    """Normalise None, a single name, or a collection of names to a list."""
     if ignore_cols is None:
         ignore_cols = []
     if not isinstance(ignore_cols, (list, tuple, set)):
@@ -614,14 +636,16 @@ def format_ignore_cols(ignore_cols):
     return ignore_cols
 
 
-def save_torch_state(folder, name, state):
+def save_torch_state(folder: str, name: str, state: object) -> str:
+    """Save state to folder/name.pt and return the file name."""
     file_name = name + ".pt"
     path = os.path.join(folder, file_name)
     torch.save(state, path)
     return file_name
 
 
-def load_torch_state(folder, file_name):
+def load_torch_state(folder: str, file_name: str) -> object:
+    """Load a state saved by save_torch_state."""
     path = os.path.join(folder, file_name)
     return torch.load(path)
 
