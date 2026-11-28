@@ -9,7 +9,8 @@ _log = logging.getLogger("utils.email")
 
 
 @plugin()
-def send_email(subject: str, body: str, recipient: str):
+def send_email(subject: str, body: str, recipient: str) -> None:
+    """Send a plain-text email from the configured Gmail account."""
     _log.info("Sending email to %s — subject: %s", recipient, subject)
     msg = MIMEText(body)
     msg["Subject"] = subject

@@ -89,19 +89,19 @@ def score_predictions(y_true: np.ndarray, y_pred: np.ndarray) -> dict:
     }
 
 
-def _fit_predict_mean(x_train, y_train, x_test) -> np.ndarray:
+def _fit_predict_mean(x_train: np.ndarray, y_train: np.ndarray, x_test: np.ndarray) -> np.ndarray:
     """Predict the training mean for every row -- the bar any model must clear."""
     return np.full(len(x_test), float(np.mean(y_train)))
 
 
-def _fit_predict_ridge(x_train, y_train, x_test) -> np.ndarray:
+def _fit_predict_ridge(x_train: np.ndarray, y_train: np.ndarray, x_test: np.ndarray) -> np.ndarray:
     """Fit a ridge regression; detects any linear signal in the features."""
     model = Ridge(alpha=RIDGE_ALPHA)
     model.fit(x_train, y_train)
     return model.predict(x_test)
 
 
-def _fit_predict_gbm(x_train, y_train, x_test) -> np.ndarray:
+def _fit_predict_gbm(x_train: np.ndarray, y_train: np.ndarray, x_test: np.ndarray) -> np.ndarray:
     """Fit a gradient-boosted tree; detects non-linear and interaction signal."""
     model = LGBMRegressor(
         n_estimators=GBM_N_ESTIMATORS,

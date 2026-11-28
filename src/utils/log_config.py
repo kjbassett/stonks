@@ -29,6 +29,7 @@ class _ExcludeTradingFilter(logging.Filter):
     """Reject records from the trading.* logger namespace (routed to trading.log instead)."""
 
     def filter(self, record: logging.LogRecord) -> bool:
+        """Keep the record unless it is from a trading logger."""
         return record.name != "trading" and not record.name.startswith("trading.")
 
 

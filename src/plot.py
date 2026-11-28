@@ -1,9 +1,12 @@
+from typing import Optional
+
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
 
-def plot_predictions_vs_targets(df):
+def plot_predictions_vs_targets(df: pd.DataFrame) -> plt.Figure:
+    """Scatter prediction against target, trimmed to the 1st-99th percentile of each."""
     preds = df["prediction"].copy()
     targets = df["target"].copy()
 
@@ -28,7 +31,9 @@ def plot_predictions_vs_targets(df):
     return fig
 
 
-def _plot_pct_stacked_hist(ax, series, is_positive, title, n_bins=80):
+def _plot_pct_stacked_hist(
+    ax: plt.Axes, series: pd.Series, is_positive: pd.Series, title: str, n_bins: int = 80
+) -> None:
     lo, hi = np.percentile(series, 1), np.percentile(series, 99)
     mask = (series > lo) & (series < hi)
     s = series[mask]
@@ -55,7 +60,9 @@ def _plot_pct_stacked_hist(ax, series, is_positive, title, n_bins=80):
     ax.legend(fontsize=8)
 
 
-def pred_hist(df):
+def pred_hist(df: pd.DataFrame) -> plt.Figure:
+    """Histograms of prediction, variance, three confidence scores and target, with
+    the share of positive targets in each bin underneath."""
     pred = df["prediction"]
     var = df["variance"]
     target = df["target"]
@@ -105,7 +112,16 @@ def pred_hist(df):
     return fig
 
 
-def plot_loss_history(train_loss_history, val_loss_history, window_size=100):
+def plot_loss_history(
+    train_loss_history: list, val_loss_history: list, window_size: int = 100
+) -> plt.Figure:
+    """Training loss as a moving average, with validation loss at each check.
+
+    Args:
+        train_loss_history: Loss per training batch.
+        val_loss_history: (step, loss) per validation.
+        window_size: Batches in the moving average.
+    """
     train_series = pd.Series(train_loss_history)
     moving_avg = train_series.rolling(window=window_size).mean()
 
@@ -135,19 +151,24 @@ def plot_loss_history(train_loss_history, val_loss_history, window_size=100):
     return fig
 
 
-def plot_training(predictions, train_loss_history, val_loss_history):
+def plot_training(
+    predictions: pd.DataFrame, train_loss_history: list, val_loss_history: list
+) -> tuple[plt.Figure, plt.Figure, plt.Figure]:
+    """The scatter, histogram and loss figures saved with every organism."""
     scatter_fig = plot_predictions_vs_targets(predictions)
     pred_hist_fig = pred_hist(predictions)
     loss_fig = plot_loss_history(train_loss_history, val_loss_history)
     return scatter_fig, pred_hist_fig, loss_fig
 
 
-def _cumulative_growth(bar_returns):
+def _cumulative_growth(bar_returns: pd.DataFrame) -> pd.Series:
     """Compound a bar-by-bar return series into growth from a starting value of 1."""
     return (1.0 + bar_returns["bar_return"]).cumprod()
 
 
-def plot_equity_curves(bar_returns, naive_bar_returns):
+def plot_equity_curves(
+    bar_returns: Optional[pd.DataFrame], naive_bar_returns: Optional[pd.DataFrame]
+) -> plt.Figure:
     """Plot a strategy's compounded equity against the naive benchmark's.
 
     Plotted as growth from 1 rather than raw equity so the two are comparable

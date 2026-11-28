@@ -21,7 +21,7 @@ async def predict_latest_data(
     log_states: bool = False,
     send_results: bool = False,
     recipients: str = None,
-):
+) -> None:
     """Run model inference and save predictions to Prediction.
 
     Args:

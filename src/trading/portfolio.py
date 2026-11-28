@@ -8,6 +8,7 @@ class Position:
     avg_price: float = 0.0
 
     def market_value(self, price: float) -> float:
+        """Value of the position at price."""
         return self.shares * price
 
 
@@ -18,6 +19,7 @@ class Portfolio:
     fees_paid: float = 0.0
 
     def total_equity(self, prices: Dict[str, float]) -> float:
+        """Cash plus every priced position; positions missing from prices count as 0."""
         equity = self.cash
         for sym, pos in self.positions.items():
             if sym in prices:

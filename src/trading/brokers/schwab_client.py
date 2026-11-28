@@ -56,10 +56,10 @@ class SchwabClient:
         """Close the underlying HTTP session."""
         await self._client.aclose()
 
-    async def __aenter__(self):
+    async def __aenter__(self) -> "SchwabClient":
         return self
 
-    async def __aexit__(self, *_):
+    async def __aexit__(self, *_: object) -> None:
         await self.aclose()
 
     # ------------------------------------------------------------------
