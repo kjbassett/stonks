@@ -116,7 +116,12 @@ async def require_context(window_days: int) -> None:
 
 
 async def _distinct_dates(table: str, start: str) -> int:
-    """Count distinct dates a table holds since a SQLite date modifier.
+    """Count distinct market days a table holds since a SQLite date modifier.
+
+    Only MarketCalendar days count. Dates are UTC, so a Friday's after-hours
+    bars land on Saturday and holiday-eve bars on the holiday; the session-only
+    context tables can never cover those, and counting them failed a fully
+    covered window at 94%.
 
     Args:
         table: Table name; must have a ``date`` column.
@@ -126,7 +131,8 @@ async def _distinct_dates(table: str, start: str) -> int:
         The number of distinct dates.
     """
     rows = await dao_manager.db.execute_query(
-        f"SELECT COUNT(DISTINCT date) FROM {table} WHERE date >= DATE('now', ?)",
+        f"SELECT COUNT(DISTINCT date) FROM {table} WHERE date >= DATE('now', ?)"
+        " AND date IN (SELECT date FROM MarketCalendar)",
         (start,), query_type="SELECT")
     return rows[0][0] if rows else 0
 
