@@ -84,7 +84,7 @@ class DataCompiler(BaseDAO):
         num_news: int = 0,
         news_history_threshold: int = 24 * 60 * 60,
         include_target: bool = True,
-        target_offset: any = "next_close",
+        target_offset: int | str = "next_close",
         include_close_ratio: bool = True,
         include_cv_close_ratio: bool = True,
         include_avg_volume_ratio: bool = True,
@@ -97,6 +97,33 @@ class DataCompiler(BaseDAO):
         include_industry_context: bool = True,
         target_type: str = TARGET_RETURN,
     ) -> pd.DataFrame:
+        """Compile one row per company bar, with features, target and optional news.
+
+        Args:
+            aggregation_interval: "hour" or "minute".
+            min_timestamp: Earliest bar end; negative is relative to now, 0 is unbounded.
+            max_timestamp: Latest bar end; negative is relative to now, 0 is unbounded.
+            max_window: Longest lookback, in bars, for the ratio features. 0 = none.
+            num_windows: How many lookbacks between 1 and max_window.
+            num_news: Most recent articles attached to each row. 0 = none.
+            news_history_threshold: How far back, in seconds, an article may be.
+            include_target: Add the target column (training) or not (inference).
+            target_offset: Bars ahead for the target, or "next_close".
+            include_close_ratio: Add close / trailing average close features.
+            include_cv_close_ratio: Add close-volatility ratio features.
+            include_avg_volume_ratio: Add volume / trailing average volume features.
+            include_cv_volume_ratio: Add volume-volatility ratio features.
+            keep_latest_only: Only each company's latest bar (inference).
+            print_query: Log the SQL at debug level.
+            symbols: Only these symbols. None = every enabled company.
+            include_after_hours: Keep bars outside the regular session.
+            include_market_context: Join market-wide returns.
+            include_industry_context: Join industry returns.
+            target_type: TARGET_RETURN or TARGET_RISK_ADJUSTED.
+
+        Returns:
+            The compiled rows.
+        """
         query, params = construct_query(
             aggregation_interval,
             min_timestamp,
@@ -187,7 +214,7 @@ def construct_query(
     max_window: int = 0,
     num_windows: int = 0,
     include_target: bool = True,
-    target_offset: any = "next_close",
+    target_offset: int | str = "next_close",
     include_close_ratio: bool = True,
     include_cv_close_ratio: bool = True,
     include_avg_volume_ratio: bool = True,
@@ -199,6 +226,11 @@ def construct_query(
     include_industry_context: bool = True,
     target_type: str = TARGET_RETURN,
 ) -> tuple[str, tuple]:
+    """Build the training query; arguments as in DataCompiler.get_data.
+
+    Returns:
+        (query, params).
+    """
     inner_query, params = construct_inner_query(
         aggregation_interval,
         min_timestamp,
@@ -240,7 +272,7 @@ def construct_inner_query(
     max_window: int = 0,
     num_windows: int = 0,
     include_target: bool = True,
-    target_offset: any = "next_close",
+    target_offset: int | str = "next_close",
     include_close_ratio: bool = True,
     include_cv_close_ratio: bool = True,
     include_avg_volume_ratio: bool = True,
@@ -251,6 +283,14 @@ def construct_inner_query(
     include_industry_context: bool = True,
     target_type: str = TARGET_RETURN,
 ) -> tuple[str, tuple]:
+    """Build the per-bar query: bars, joins and every windowed column, unfiltered.
+
+    Row filters belong to construct_full_query, which wraps this; see there for
+    why. Arguments as in DataCompiler.get_data.
+
+    Returns:
+        (query, params).
+    """
     ctes = []  # common table expressions
     columns = ["c.symbol"]
     joins = [
@@ -432,7 +472,9 @@ def construct_bar_shape_columns() -> list:
     ]
 
 
-def construct_company_metrics_columns(aggregation_interval, target_offset):
+def construct_company_metrics_columns(
+    aggregation_interval: str, target_offset: int | str
+) -> Tuple[List[str], List[str]]:
     """Join the precomputed per-company spread, volatility and volume context.
 
     Args:
@@ -490,7 +532,9 @@ def return_std_column(offset: int) -> str:
     return f"{COMPANY_METRICS_ALIAS}.return_std_{offset}bar"
 
 
-def construct_target_column(aggregation_interval, offset, target_type=TARGET_RETURN):
+def construct_target_column(
+    aggregation_interval: str, offset: int | str, target_type: str = TARGET_RETURN
+) -> Tuple[List[str], List[str], List[str]]:
     """Build the target expression for one aggregation interval and horizon.
 
     Args:
@@ -583,7 +627,15 @@ LEFT JOIN TradingDataAggregation tt
         return columns, joins, filters
 
 
-def construct_market_timing_columns(aggregation_interval):
+def construct_market_timing_columns(aggregation_interval: str) -> Tuple[List[str], List[str]]:
+    """Seconds to the next close and an after-hours flag, from MarketCalendar.
+
+    Returns:
+        (columns, joins) for the inner query.
+
+    Raises:
+        NotImplementedError: For minute aggregations.
+    """
     if aggregation_interval == "minute":
         raise NotImplementedError(
             "construct_market_timing_columns not implemented for minute aggregations"
@@ -612,7 +664,8 @@ def construct_market_timing_columns(aggregation_interval):
     return columns, joins
 
 
-def construct_dt_columns(aggregation_interval):
+def construct_dt_columns(aggregation_interval: str) -> List[str]:
+    """Day-of-week and month columns for the inner query."""
     columns = []
     weekday_str = """
     WHEN '0' THEN 'Sunday'
@@ -941,14 +994,21 @@ def construct_context_residual_columns(
 
 
 def construct_calculated_columns(
-    aggregation_interval,
-    max_window,
-    num_windows,
-    include_close_ratio=True,
-    include_cv_close_ratio=True,
-    include_avg_volume_ratio=True,
-    include_cv_volume_ratio=True,
-):
+    aggregation_interval: str,
+    max_window: int,
+    num_windows: int,
+    include_close_ratio: bool = True,
+    include_cv_close_ratio: bool = True,
+    include_avg_volume_ratio: bool = True,
+    include_cv_volume_ratio: bool = True,
+) -> List[str]:
+    """Ratio features of each bar against its trailing windows.
+
+    Arguments as in DataCompiler.get_data.
+
+    Returns:
+        Column expressions; empty when max_window or num_windows is 0.
+    """
     # guard clause
     if max_window == 0 or num_windows == 0:
         return []
@@ -1010,20 +1070,40 @@ def construct_calculated_columns(
 
 
 def construct_full_query(
-    inner_query,
-    keep_latest_only,
-    include_target,
-    target_offset,
-    include_after_hours=True,
-    max_window=0,
-    num_windows=0,
-    include_market_context=False,
-    include_industry_context=False,
-    include_market_residuals=False,
-    include_industry_residuals=False,
-    target_type=TARGET_RETURN,
-    has_row_count=True,
-):
+    inner_query: str,
+    keep_latest_only: bool,
+    include_target: bool,
+    target_offset: int | str,
+    include_after_hours: bool = True,
+    max_window: int = 0,
+    num_windows: int = 0,
+    include_market_context: bool = False,
+    include_industry_context: bool = False,
+    include_market_residuals: bool = False,
+    include_industry_residuals: bool = False,
+    target_type: str = TARGET_RETURN,
+    has_row_count: bool = True,
+) -> str:
+    """Wrap the inner query with the row filters and the final projection.
+
+    Args:
+        inner_query: From construct_inner_query.
+        keep_latest_only: Only each company's latest bar.
+        include_target: Drop rows with no target, and bound its magnitude.
+        target_offset: As in DataCompiler.get_data.
+        include_after_hours: Keep bars outside the regular session.
+        max_window: As in DataCompiler.get_data; sets which lags must exist.
+        num_windows: As in DataCompiler.get_data.
+        include_market_context: Require the market context columns.
+        include_industry_context: Require the industry context columns.
+        include_market_residuals: Add returns net of the market.
+        include_industry_residuals: Add returns net of the industry.
+        target_type: TARGET_RETURN or TARGET_RISK_ADJUSTED.
+        has_row_count: The bars carry row_count, so thin bars can be dropped.
+
+    Returns:
+        The query.
+    """
     # Row filters live here, not in construct_inner_query: the inner query's
     # window functions need their whole row sequence intact, and a WHERE there
     # would truncate it.

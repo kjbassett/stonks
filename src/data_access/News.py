@@ -11,6 +11,7 @@ class News(BaseDAO):
     async def get_timestamps_by_company(
         self, company_id: int, min_timestamp: int = 0
     ) -> pd.DataFrame:
+        """Read the publish times of a company's articles after min_timestamp."""
         query = f"""
         SELECT timestamp
         FROM News INNER JOIN NewsCompanyLink
@@ -23,7 +24,8 @@ class News(BaseDAO):
         )
         return data
 
-    async def clean_data(self, min_timestamp: int):
+    async def clean_data(self, min_timestamp: int) -> None:
+        """Delete articles older than min_timestamp, links to disabled companies, and orphaned articles."""
         # Delete items from linking table for companies with ticker type having enabled = 0
         query = """DELETE FROM NewsCompanyLink WHERE company_id IN (
             SELECT Company.id

@@ -2,7 +2,9 @@
 import importlib.util
 import logging
 import os
+from typing import List, Optional, Tuple, Union
 
+import pandas as pd
 from ezmt.storage import TrainingStore
 from src.data_access.base_dao import BaseDAO
 from src.data_access.db.async_database import AsyncDatabase
@@ -14,15 +16,18 @@ _log = logging.getLogger("data_access.dao_manager")
 
 
 class DAOManager:
+    """Singleton holding the database and one DAO per table."""
+
     _instance = None
 
-    def __new__(cls):
+    def __new__(cls) -> "DAOManager":
         if cls._instance is None:
             cls._instance = super(DAOManager, cls).__new__(cls)
             cls._instance.daos = {}
         return cls._instance
 
-    async def initialize(self):
+    async def initialize(self) -> None:
+        """Open the database and load a DAO for every table."""
         name = os.path.join(config["db_folder"], config["db_name"])
         self.db = AsyncDatabase(name)
         # ezmt owns its training tables. Pointed at this same file so
@@ -35,7 +40,8 @@ class DAOManager:
 
         _log.debug("Loaded DAOs: %s", list(self.daos))
 
-    async def load_custom_daos(self):
+    async def load_custom_daos(self) -> None:
+        """Load each DAO class in this folder, replacing the generic DAO for its table."""
         # Read in any custom data access objects, potentially overwriting the base ones
 
         # Get folder of this file
@@ -75,21 +81,28 @@ class DAOManager:
             self.daos[dao_name] = dao_class(self.db)
             await self.daos[dao_name].init2()
 
-    async def load_default_daos(self):
+    async def load_default_daos(self) -> None:
+        """Give every table a generic BaseDAO."""
         all_tables = await self.db.get_all_tables()
         # Create base data access objects for all tables
         for table in all_tables:
             self.daos[table] = BaseDAO(self.db, table)
             await self.daos[table].init2()
 
-    def get_dao(self, dao_name):
+    def get_dao(self, dao_name: str) -> Optional[BaseDAO]:
+        """The DAO named dao_name, or None."""
         return self.daos.get(dao_name)
 
     @plugin()
     async def clean_data(
         self,
         min_timestamp: int = 0,
-    ):
+    ) -> None:
+        """Delete expired rows from every DAO that supports it.
+
+        Args:
+            min_timestamp: Oldest timestamp to keep. 0 = the retention cutoff.
+        """
         if min_timestamp == 0:
             min_timestamp = earliest_market_time()
         for table, dao in self.daos.items():
@@ -103,17 +116,20 @@ dao_manager = DAOManager()
 
 
 @init
-async def initialize_dao_manager():
+async def initialize_dao_manager() -> None:
+    """Open the database when webrock starts."""
     await dao_manager.initialize()
 
 
 @shutdown
-async def shutdown_dao_manager():
+async def shutdown_dao_manager() -> None:
+    """Close the database when webrock stops."""
     await dao_manager.db.close()
 
 
 @plugin()
-async def query_db(sql: str):
+async def query_db(sql: str) -> Union[int, List[Tuple]]:
+    """Run raw SQL and log the result. For inspection from the web UI."""
     result = await dao_manager.db.execute_query(sql)
     _log.info("Query result: %s", result)
     return result
@@ -134,7 +150,8 @@ async def compile_data(
     include_avg_volume_ratio: bool = True,
     include_cv_volume_ratio: bool = True,
     keep_latest_only: bool = False,
-):
+) -> pd.DataFrame:
+    """Compile hourly training rows; see DataCompiler.get_data for the arguments."""
     structured_data_dao = dao_manager.get_dao("DataCompiler")
     structured_data = await structured_data_dao.get_data(
         "hour",

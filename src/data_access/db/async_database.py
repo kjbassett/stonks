@@ -3,7 +3,7 @@ import datetime
 import logging
 import pathlib
 import time
-from typing import Tuple, Union, List
+from typing import List, Optional, Tuple, Union
 
 import aiosqlite
 import pandas as pd
@@ -16,6 +16,8 @@ _SLOW_QUERY_THRESHOLD_S = 30.0
 
 
 class AsyncDatabase:
+    """SQLite access with one writer connection and a pool of read-only ones."""
+
     def __init__(self, db_path: str, read_pool_size: int = _READ_POOL_SIZE):
         self.db_path = db_path
         self.conn = None  # single writer connection
@@ -31,7 +33,8 @@ class AsyncDatabase:
         self.backup_in_progress = asyncio.Event()
         self.backup_in_progress.set()  # Initially allow operations
 
-    async def connect(self):
+    async def connect(self) -> None:
+        """Open the writer and the read-only pool, if not already open."""
         if self.conn is None:
             self.conn = await aiosqlite.connect(self.db_path)
             await self.conn.execute("PRAGMA journal_mode = WAL;")
@@ -48,7 +51,8 @@ class AsyncDatabase:
                 self._read_conns.append(rconn)
                 await self._read_pool.put(rconn)
 
-    async def close(self):
+    async def close(self) -> None:
+        """Wait for running queries, then close every connection."""
         if self.conn is not None:
             while self.active_operations > 0:  # Wait for all operations to finish
                 await asyncio.sleep(0.5)  # Allow other tasks to run
@@ -69,10 +73,23 @@ class AsyncDatabase:
         query: str,
         params: Union[Tuple, List] = (),
         return_type: str = "list",
-        many=False,
-        query_type="",
-        print_query=False,
+        many: bool = False,
+        query_type: str = "",
+        print_query: bool = False,
     ) -> Union[int, pd.DataFrame, List[Tuple]]:
+        """Run one query: writes on the locked writer, reads on the read pool.
+
+        Args:
+            query: SQL with ? placeholders.
+            params: Values for the placeholders, or a list of tuples when many.
+            return_type: "list" or "DataFrame", for reads.
+            many: Use executemany.
+            query_type: "INSERT", "UPDATE" or "DELETE" for writes; anything else reads.
+            print_query: Log the query at debug level.
+
+        Returns:
+            Rows for a read; number of rows affected for a write.
+        """
         await self.connect()
         async with self.query_limiter:  # Don't let the number of queries grow to infinity
             await self.backup_in_progress.wait()  # Wait if a backup is in progress
@@ -120,10 +137,10 @@ class AsyncDatabase:
         query: str,
         params: Union[Tuple, List] = (),
         return_type: str = "list",
-        many=False,
-        query_type="",
-        print_query=False,
-        conn=None,
+        many: bool = False,
+        query_type: str = "",
+        print_query: bool = False,
+        conn: Optional[aiosqlite.Connection] = None,
     ) -> Union[int, pd.DataFrame, List[Tuple]]:
         conn = conn if conn is not None else self.conn
         if print_query:
@@ -147,20 +164,23 @@ class AsyncDatabase:
             await cursor.close()
             return rowcount  # Return number of rows affected
 
-    async def get_all_tables(self):
+    async def get_all_tables(self) -> List[str]:
+        """Names of every table."""
         result = await self.execute_query(
             "SELECT name FROM sqlite_master WHERE type = 'table';"
         )
         return [row[0] for row in result]
 
     @alru_cache
-    async def table_exists(self, table: str):
+    async def table_exists(self, table: str) -> bool:
+        """Report whether table exists. Cached."""
         result = await self.execute_query(
             f"SELECT name FROM sqlite_master WHERE type = 'table' AND name = '{table}';"
         )
         return bool(result)
 
-    async def recreate_all_indices(self):
+    async def recreate_all_indices(self) -> None:
+        """Drop and recreate every user-defined index."""
         # Get all user-defined index names and their creation SQL
         indices = await self.execute_query(
             """
@@ -236,7 +256,7 @@ class AsyncDatabase:
         loop = asyncio.get_running_loop()
         await loop.run_in_executor(None, shutil.copy, self.db_path, backup_path)
 
-    async def optimize(self):
+    async def optimize(self) -> None:
         """
         Performs SQLite maintenance:
         1. Checks fragmentation (freelist / page_count)

@@ -89,6 +89,7 @@ class TradingDataAggregation(BaseDAO):
         await self.db.execute_query(query, params, query_type="INSERT")
 
     async def clean_data(self, min_timestamp: int) -> None:
+        """Delete aggregations ending before min_timestamp or for disabled companies."""
         # delete old data and data on companies with disabled ticker types
         query = f"""
         DELETE FROM {self.table_name} 

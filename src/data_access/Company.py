@@ -16,6 +16,16 @@ class Company(BaseDAO):
     async def get(
         self, columns: list | tuple | str = "*", include_all: bool = False, **kwargs
     ) -> Union[pd.DataFrame, List[Tuple]]:
+        """Read companies, by default only enabled ones on active exchanges and ticker types.
+
+        Args:
+            columns: Company columns to select, as a list or comma-separated string.
+            include_all: Skip the enabled/exchange/ticker-type filters.
+            **kwargs: Extra filters, as in BaseDAO.get.
+
+        Returns:
+            Matching companies as a DataFrame.
+        """
         if isinstance(columns, str):
             columns = columns.replace(" ", "").split(",")
         for i in range(len(columns)):

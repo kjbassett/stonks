@@ -40,7 +40,7 @@ async def recreate_indices() -> None:
 
 
 @plugin()
-async def optimize_db() -> str:
+async def optimize_db() -> None:
     """Checkpoint the WAL, VACUUM if fragmented, and run PRAGMA optimize."""
     return await dao_manager.db.optimize()
 
