@@ -15,6 +15,7 @@ return immediately without waiting for disk I/O (the Listener drains the queue
 in a background daemon thread).
 """
 
+import atexit
 import logging
 import logging.handlers
 import os
@@ -100,6 +101,9 @@ def setup_logging(log_dir: str | None = None) -> None:
         log_queue, trading_file, app_file, console, respect_handler_level=True
     )
     _listener.start()
+    # The listener thread is a daemon: without this, records still queued at
+    # exit are lost, often the very ones explaining why the process stopped.
+    atexit.register(shutdown_logging)
 
     queue_handler = logging.handlers.QueueHandler(log_queue)
 
@@ -123,7 +127,7 @@ def setup_logging(log_dir: str | None = None) -> None:
 
 
 def shutdown_logging() -> None:
-    """Stop the queue listener gracefully (call at process exit if needed)."""
+    """Flush queued records and stop the listener. Registered to run at exit."""
     global _listener
     if _listener is not None:
         _listener.stop()
