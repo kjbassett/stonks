@@ -24,98 +24,53 @@ class TradingDataAggregation(BaseDAO):
             end: Unix timestamp for the end of the window (exclusive).
         """
         placeholders = ",".join("?" * len(company_ids))
-        params: Tuple = (start, end, *company_ids, start, end, *company_ids)
+        params: Tuple = (start, end, *company_ids)
         query = f"""
-    WITH RowCounts AS (
+    -- One pass over the minute bars. Open and close come from the first and
+    -- last bar by primary-key lookup; per-group correlated subqueries made this
+    -- step take hours.
+    WITH Grouped AS (
         SELECT
-            td.company_id,
-            DATE(td.timestamp, 'unixepoch') AS date,
-            strftime('%H', td.timestamp, 'unixepoch') AS hour,
+            company_id,
+            DATE(timestamp, 'unixepoch') AS date, -- TODO convert to eastern time zone maybe
+            strftime('%H', timestamp, 'unixepoch') AS hour,
+            MIN(timestamp) AS start,
+            MAX(timestamp) AS end,
+            MAX(high) AS high,
+            MIN(low) AS low,
+            AVG(close) AS avg_close,
+            AVG(volume) AS avg_volume,
+            AVG(close * close) AS avg_sq_close,
+            AVG(volume * volume) AS avg_sq_volume,
             COUNT(*) AS row_count
-        FROM TradingData td
-        WHERE td.timestamp >= ?
-            AND td.timestamp < ?
-            AND td.company_id IN ({placeholders})
-        GROUP BY td.company_id, DATE(td.timestamp, 'unixepoch'), strftime('%H', td.timestamp, 'unixepoch')
+        FROM TradingData
+        WHERE timestamp >= ? AND timestamp < ? AND company_id IN ({placeholders})
+        GROUP BY company_id, date, hour
     ),
-    -- Get trading data that has not been aggregated yet.
-    FilteredData AS (
-        SELECT
-            td.company_id,
-            DATE(td.timestamp, 'unixepoch') AS date, -- TODO convert to eastern time zone maybe
-            strftime('%H', td.timestamp, 'unixepoch') AS hour,
-            td.timestamp,
-            td.open,
-            td.high,
-            td.low,
-            td.close,
-            td.volume
-        FROM TradingData td
-        LEFT JOIN RowCounts rc
-        ON td.company_id = rc.company_id
-        AND DATE(td.timestamp, 'unixepoch') = rc.date
-        AND strftime('%H', td.timestamp, 'unixepoch') = rc.hour
+    -- Only hours that are new, or have more bars than when last aggregated.
+    Changed AS (
+        SELECT g.*
+        FROM Grouped g
         LEFT JOIN TradingDataAggregation tda
-        ON td.company_id = tda.company_id
-        AND DATE(td.timestamp, 'unixepoch') = tda.date
-        AND strftime('%H', td.timestamp, 'unixepoch') = tda.hour
-        WHERE
-            (td.timestamp >= ? AND td.timestamp < ?)
-            AND td.company_id IN ({placeholders})
-            -- only include data if there is more data in the aggregation than the currently saved aggregation
-            AND (tda.row_count IS NULL or rc.row_count > tda.row_count)
-    ),
-    -- Group the filtered data by company, date, and hour.
-    GroupedData AS (
-        SELECT
-            fd.company_id,
-            fd.date,
-            fd.hour,
-            MIN(fd.timestamp) AS start,
-            MAX(fd.timestamp) AS end,
-            (SELECT fd2.open FROM FilteredData fd2 WHERE fd2.company_id = fd.company_id AND fd2.date = fd.date AND fd2.hour = fd.hour ORDER BY fd2.timestamp ASC LIMIT 1) AS open,
-            MAX(fd.high) AS high,
-            MIN(fd.low) AS low,
-            (SELECT fd2.close FROM FilteredData fd2 WHERE fd2.company_id = fd.company_id AND fd2.date = fd.date AND fd2.hour = fd.hour ORDER BY fd2.timestamp DESC LIMIT 1) AS close,
-            AVG(fd.close) AS avg_close,
-            AVG(fd.volume) AS avg_volume,
-            AVG(fd.close * fd.close) as avg_sq_close,
-            AVG(fd.volume * fd.volume) AS avg_sq_volume,
-            COUNT(*) AS row_count,
-            CAST(strftime('%s', fd.date || ' ' || fd.hour || ':59:59') AS INTEGER) AS period_end
-        FROM FilteredData fd
-        GROUP BY fd.company_id, fd.date, fd.hour
-    ),
-    -- Perform some additional calculations from the grouped data
-    CalculatedMetrics AS (
-        SELECT
-            gd.company_id,
-            gd.date,
-            gd.hour,
-            gd.start,
-            gd.end,
-            gd.open,
-            gd.high,
-            gd.low,
-            gd.close,
-            gd.avg_close,
-            gd.avg_volume,
-            gd.row_count,
-            (gd.close - gd.open) / gd.open AS price_change,
-            (CASE WHEN gd.avg_close != 0 THEN 
-                SQRT(gd.avg_sq_close - gd.avg_close * gd.avg_close) / gd.avg_close 
-            ELSE 0 END) AS cv_close,
-            (CASE WHEN gd.avg_volume != 0 THEN 
-                SQRT(gd.avg_sq_volume - gd.avg_volume * gd.avg_volume) / gd.avg_volume
-            ELSE 0 END) AS cv_volume
-        FROM GroupedData gd
+            ON tda.company_id = g.company_id AND tda.date = g.date AND tda.hour = g.hour
+        WHERE tda.row_count IS NULL OR g.row_count > tda.row_count
     )
     INSERT INTO TradingDataAggregation (
         company_id, interval, date, hour, start, end, open, high, low, close, avg_close, cv_close, price_change, avg_volume, cv_volume, row_count
     )
     SELECT
-        company_id, 'hour', date, hour, start, end, open, high, low, close, avg_close, cv_close, price_change, avg_volume, cv_volume, row_count
-    FROM CalculatedMetrics 
+        c.company_id, 'hour', c.date, c.hour, c.start, c.end, first.open, c.high, c.low, last.close,
+        c.avg_close,
+        CASE WHEN c.avg_close != 0
+            THEN SQRT(c.avg_sq_close - c.avg_close * c.avg_close) / c.avg_close ELSE 0 END,
+        (last.close - first.open) / first.open,
+        c.avg_volume,
+        CASE WHEN c.avg_volume != 0
+            THEN SQRT(c.avg_sq_volume - c.avg_volume * c.avg_volume) / c.avg_volume ELSE 0 END,
+        c.row_count
+    FROM Changed c
+    JOIN TradingData first ON first.company_id = c.company_id AND first.timestamp = c.start
+    JOIN TradingData last ON last.company_id = c.company_id AND last.timestamp = c.end
     WHERE true -- sqlite needs a WHERE clause so it knows that the ON is part of the UPSERT and not part of a table join
     ON CONFLICT (company_id, interval, date, hour) DO UPDATE SET
         start = excluded.start,
