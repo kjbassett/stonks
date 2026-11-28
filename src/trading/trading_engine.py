@@ -674,7 +674,14 @@ async def backtest_policy(
         max_drawdown_pct=max_drawdown_pct,
         stop_loss_pct=stop_loss_pct,
     )
-    return await engine.backtest()
+    result = await engine.backtest()
+    # The broker steps through its whole price history, but nothing can trade
+    # before the first prediction, so earlier points are flat cash.
+    first_tradeable = predictions["timestamp"].min()
+    result["equity_curve"] = [
+        point for point in result["equity_curve"] if point[0] >= first_tradeable
+    ]
+    return result
 
 
 def to_bar_returns(equity_curve: List[Tuple[float, float]]) -> pd.DataFrame:

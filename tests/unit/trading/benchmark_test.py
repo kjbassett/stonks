@@ -231,6 +231,31 @@ class TestBacktestPolicy(unittest.IsolatedAsyncioTestCase):
         equity = [e for _, e in result["equity_curve"]]
         self.assertGreater(equity[-1], equity[0])
 
+    async def test_the_curve_starts_at_the_first_prediction(self):
+        # Arrange - prices run from bar 0, predictions only from bar 3.
+        self.predictions = self.predictions[self.predictions["timestamp"] >= 3 * HOUR]
+        # Act
+        result = await self._backtest()
+        # Assert
+        self.assertEqual(result["equity_curve"][0][0], 3 * HOUR)
+
+    async def test_the_trimmed_curve_still_starts_at_the_starting_cash(self):
+        # Arrange
+        self.predictions = self.predictions[self.predictions["timestamp"] >= 3 * HOUR]
+        # Act
+        result = await self._backtest()
+        # Assert
+        self.assertAlmostEqual(result["equity_curve"][0][1], STARTING_CASH)
+
+    async def test_predictions_on_the_last_bar_leave_one_point(self):
+        # Arrange
+        last = self.prices["timestamp"].max()
+        self.predictions = self.predictions[self.predictions["timestamp"] == last]
+        # Act
+        result = await self._backtest()
+        # Assert
+        self.assertEqual([ts for ts, _ in result["equity_curve"]], [last])
+
     async def test_missing_prediction_columns_are_rejected(self):
         # Arrange
         broken = self.predictions.drop(columns=["variance"])
