@@ -7,7 +7,6 @@ from src.utils.maintenance import (
     DEFAULT_BACKUP_PATH,
     MaintenanceOptions,
     _ordered_steps,
-    run_all_maintenance,
     run_maintenance,
 )
 
@@ -87,7 +86,7 @@ class TestRunMaintenance(MaintenanceTestCase):
         with patch("src.utils.maintenance._ordered_steps",
                    return_value=[]) as ordered:
             # Act
-            await run_maintenance(options=options)
+            await run_maintenance(backup_path="D:/elsewhere")
         # Assert
         ordered.assert_called_once_with(options)
 
@@ -99,7 +98,7 @@ class TestStepSelection(MaintenanceTestCase):
         steps = fake_steps(["a", "b", "c"])
         self.patch_steps(steps)
         # Act
-        results = await run_maintenance(["a", "c"])
+        results = await run_maintenance("a, c")
         # Assert
         self.assertEqual(list(results), ["a", "c"])
         steps[1][1].assert_not_awaited()
@@ -111,19 +110,18 @@ class TestStepSelection(MaintenanceTestCase):
                  for name in ("first", "second")]
         self.patch_steps(steps)
         # Act
-        await run_maintenance(["second", "first"])
+        await run_maintenance("second, first")
         # Assert
         self.assertEqual(calls, ["first", "second"])
 
-    async def test_an_empty_choice_runs_nothing(self):
-        # Arrange - edge case: [] is a choice, unlike None.
-        steps = fake_steps(["a"])
+    async def test_blank_entries_are_ignored(self):
+        # Arrange - edge case: a trailing comma from the textbox.
+        steps = fake_steps(["a", "b"])
         self.patch_steps(steps)
         # Act
-        results = await run_maintenance([])
+        results = await run_maintenance("b, ,")
         # Assert
-        self.assertEqual(results, {})
-        steps[0][1].assert_not_awaited()
+        self.assertEqual(list(results), ["b"])
 
     async def test_an_unknown_step_runs_nothing(self):
         # Arrange - a typo must not quietly run the rest.
@@ -131,7 +129,7 @@ class TestStepSelection(MaintenanceTestCase):
         self.patch_steps(steps)
         # Act / Assert
         with self.assertRaises(ValueError):
-            await run_maintenance(["a", "nope"])
+            await run_maintenance("a, nope")
         steps[0][1].assert_not_awaited()
 
 
@@ -221,39 +219,26 @@ class TestOptionsAreBound(unittest.TestCase):
         self.assertEqual(args, (-730,))
 
 
-class TestPluginWrapper(unittest.IsolatedAsyncioTestCase):
-
-    async def run_plugin(self, *args, **kwargs):
-        with patch("src.utils.maintenance.run_maintenance",
-                   new=AsyncMock(return_value={"a": "ok in 0s"})) as runner:
-            result = await run_all_maintenance(*args, **kwargs)
-        return runner, result
-
-    async def test_it_forwards_to_run_maintenance(self):
-        # Act
-        runner, result = await self.run_plugin(
-            "hourly aggregations, backup", "D:/elsewhere", 2400, "AAPL", -30)
-        # Assert
-        runner.assert_awaited_once_with(
-            ["hourly aggregations", "backup"],
-            MaintenanceOptions("D:/elsewhere", 2400, "AAPL", -30))
-        self.assertEqual(result, {"a": "ok in 0s"})
-
-    async def test_no_steps_means_every_step(self):
-        runner, _result = await self.run_plugin()
-        runner.assert_awaited_once_with(None, MaintenanceOptions())
-
-    async def test_blank_entries_are_ignored(self):
-        # Edge case: a trailing comma from the textbox.
-        runner, _result = await self.run_plugin("backup, ,")
-        runner.assert_awaited_once_with(["backup"], MaintenanceOptions())
-
-    async def test_it_defaults_to_the_configured_backup_path(self):
-        runner, _result = await self.run_plugin()
-        self.assertEqual(runner.await_args.args[1].backup_path, DEFAULT_BACKUP_PATH)
+class TestPluginRegistration(unittest.IsolatedAsyncioTestCase):
 
     def test_it_is_registered_as_a_plugin(self):
-        self.assertTrue(getattr(run_all_maintenance, "is_plugin", False))
+        self.assertTrue(getattr(run_maintenance, "is_plugin", False))
+
+    async def test_every_option_reaches_the_steps(self):
+        # Arrange - the plugin's primitives become one options object.
+        with patch("src.utils.maintenance._ordered_steps",
+                   return_value=[]) as ordered:
+            # Act
+            await run_maintenance("", "D:/elsewhere", 2400, "AAPL", -30)
+        # Assert
+        ordered.assert_called_once_with(
+            MaintenanceOptions("D:/elsewhere", 2400, "AAPL", -30))
+
+    async def test_the_defaults_use_the_configured_backup_path(self):
+        with patch("src.utils.maintenance._ordered_steps",
+                   return_value=[]) as ordered:
+            await run_maintenance()
+        self.assertEqual(ordered.call_args.args[0].backup_path, DEFAULT_BACKUP_PATH)
 
 
 if __name__ == "__main__":

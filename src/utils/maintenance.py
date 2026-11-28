@@ -149,24 +149,42 @@ def _select_steps(
     return [(label, step) for label, step in steps if label in labels]
 
 
+@plugin(backup_path={"ui_element": "textbox", "default": DEFAULT_BACKUP_PATH})
 async def run_maintenance(
-    steps: Optional[Sequence[str]] = None,
-    options: MaintenanceOptions = MaintenanceOptions(),
+    steps: str = "",
+    backup_path: str = DEFAULT_BACKUP_PATH,
+    lookback_hours: int = 0,
+    companies: str = "",
+    split_since_days: int = 0,
 ) -> Dict[str, str]:
-    """Run the selected maintenance steps in order.
+    """Run the maintenance sequence, or the chosen part of it, in order.
 
     A failing step is logged and recorded, and the run continues: every step is
-    idempotent, and stopping would skip the backup.
+    idempotent, and stopping would skip the backup. From a terminal:
+    ``rock call src.utils.maintenance.run_maintenance --steps "backup"``.
 
     Args:
-        steps: Labels of the steps to run, in any order. None runs every step.
-        options: Arguments wired through to the steps.
+        steps: Comma-separated step labels, e.g. "hourly aggregations, backup".
+            Empty runs every step.
+        backup_path: Directory the backup step writes into.
+        lookback_hours: How far back the aggregation steps rebuild. 0 = all time.
+        companies: Symbols, "watchlist", or empty for all; limits the fills and
+            the hourly aggregation.
+        split_since_days: Day offset to look for splits from, e.g. -730. 0 resumes
+            from the latest split already recorded.
 
     Returns:
-        Step label to "ok in Ns" or "failed: <error>".
+        Step label to "ok in Ns", "failed: <error>" or "skipped: stop requested".
     """
+    labels = [label.strip() for label in steps.split(",") if label.strip()] or None
+    options = MaintenanceOptions(backup_path, lookback_hours, companies, split_since_days)
+    return await _run_steps(_select_steps(_ordered_steps(options), labels))
+
+
+async def _run_steps(steps: List[Tuple[str, Callable[[], Awaitable]]]) -> Dict[str, str]:
+    """Await each step in turn, recording its outcome and honouring pause and stop."""
     results: Dict[str, str] = {}
-    for label, step in _select_steps(_ordered_steps(options), steps):
+    for label, step in steps:
         await wait_while_paused()
         if is_stop_requested():
             _log.warning("Stop requested; skipping the remaining steps.")
@@ -182,47 +200,3 @@ async def run_maintenance(
         results[label] = f"ok in {time.monotonic() - started:.0f}s"
         _log.info("Maintenance step %r %s", label, results[label])
     return results
-
-
-@plugin(backup_path={"ui_element": "textbox", "default": DEFAULT_BACKUP_PATH})
-async def run_all_maintenance(
-    steps: str = "",
-    backup_path: str = DEFAULT_BACKUP_PATH,
-    lookback_hours: int = 0,
-    companies: str = "",
-    split_since_days: int = 0,
-) -> Dict[str, str]:
-    """Run the maintenance sequence, or the chosen part of it.
-
-    Args:
-        steps: Comma-separated step labels, e.g. "hourly aggregations, backup".
-            Empty runs every step.
-        backup_path: Directory the backup step writes into.
-        lookback_hours: How far back the aggregation steps rebuild. 0 = all time.
-        companies: Symbols, "watchlist", or empty for all; limits the fills and
-            the hourly aggregation.
-        split_since_days: Day offset to look for splits from, e.g. -730. 0 resumes
-            from the latest split already recorded.
-
-    Returns:
-        Step label to outcome.
-    """
-    labels = [label.strip() for label in steps.split(",") if label.strip()] or None
-    options = MaintenanceOptions(backup_path, lookback_hours, companies, split_since_days)
-    return await run_maintenance(labels, options)
-
-
-async def _main() -> None:
-    """Stand up the DAOs, run maintenance, and close cleanly."""
-    await dao_manager.initialize()
-    try:
-        for label, outcome in (await run_maintenance()).items():
-            print(f"{label:22s} {outcome}")
-    finally:
-        await dao_manager.db.close()
-
-
-if __name__ == "__main__":
-    import asyncio
-
-    asyncio.run(_main())
