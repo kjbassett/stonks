@@ -66,10 +66,10 @@ from webrock.decorator import plugin
 # Weighted toward validation on purpose. Evaluating a threshold strategy needs
 # many independent periods, and with a ~24-bar target sampled hourly, adjacent
 # observations overlap almost entirely - a validation set of 35 hour buckets is
-# worth only about 1.5 independent periods. These fractions put 20% of the data
-# in validation rather than the 10% used previously.
-TRAIN_FRACTION = 0.70
-EARLY_STOPPING_SHARE_OF_HOLDOUT = 1.0 / 3.0
+# worth only about 1.5 independent periods. These fractions put 30% of the data
+# in validation (about six weeks of a 180-day window) and 10% in early stopping.
+TRAIN_FRACTION = 0.60
+EARLY_STOPPING_SHARE_OF_HOLDOUT = 1.0 / 4.0
 
 # Organisms per generation. With the network pinned, organisms fork only at the
 # last gene, so each extra one costs a single backtest against predictions that
