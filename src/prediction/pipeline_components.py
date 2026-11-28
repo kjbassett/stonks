@@ -363,7 +363,8 @@ def scale_data(
         cols = df.select_dtypes(include=[np.number]).columns.difference(ignore_cols)
         _means = {k: v for k, v in means.items() if k in cols}
         _stds = {k: v for k, v in stds.items() if k in cols}
-        df.loc[:, cols] = (df[cols] - pd.Series(_means)) / pd.Series(_stds)
+        # Plain assignment, not .loc: it lets int columns become float.
+        df[cols] = (df[cols] - pd.Series(_means)) / pd.Series(_stds)
         return df
 
     dataframe = _apply(dataframe)

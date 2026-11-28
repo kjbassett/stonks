@@ -4,6 +4,7 @@ import os
 import shutil
 import tempfile
 import unittest
+import warnings
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import numpy as np
@@ -16,6 +17,7 @@ from src.prediction.pipeline_components import (
     load_data,
     load_embedding_lookup,
     save_embedding_lookup,
+    scale_data,
 )
 
 
@@ -309,3 +311,41 @@ class TestKeepRowsWithNews(unittest.TestCase):
         # Act / Assert
         with self.assertRaises(ValueError):
             keep_rows_with_news(frame, is_news_required=True)
+
+
+class TestScaleData(unittest.TestCase):
+
+    def frame(self):
+        return pd.DataFrame({"volume": [10, 20, 30], "price": [1.0, 2.0, 3.0], "id": [7, 8, 9]})
+
+    def test_an_int_column_is_scaled_without_a_dtype_warning(self):
+        # Arrange - fractional results, which an int column cannot hold; pandas
+        # will raise on that in a future version.
+        df = pd.DataFrame({"volume": [10, 20, 60]})
+        # Act
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", FutureWarning)
+            scaled, _test, _means, _stds = scale_data(df, target_col="none")
+        # Assert
+        np.testing.assert_allclose(scaled["volume"], [-0.7559289, -0.3779645, 1.1338934], rtol=1e-6)
+
+    def test_ignored_columns_keep_their_values_and_type(self):
+        scaled, *_ = scale_data(self.frame(), ignore_cols=["id"], target_col="none")
+        self.assertEqual(list(scaled["id"]), [7, 8, 9])
+        self.assertTrue(pd.api.types.is_integer_dtype(scaled["id"]))
+
+    def test_the_test_set_uses_the_training_statistics(self):
+        # Edge case: a test value outside the training range.
+        test_df = pd.DataFrame({"volume": [40], "price": [2.0], "id": [1]})
+        _train, scaled_test, *_ = scale_data(self.frame(), test_df, ignore_cols=["id"], target_col="none")
+        self.assertEqual(scaled_test["volume"].iloc[0], 2.0)
+
+    def test_a_constant_column_does_not_divide_by_zero(self):
+        # Edge case: zero spread.
+        df = pd.DataFrame({"flat": [5, 5, 5]})
+        scaled, *_ = scale_data(df, target_col="none")
+        self.assertEqual(list(scaled["flat"]), [0.0, 0.0, 0.0])
+
+
+if __name__ == "__main__":
+    unittest.main()
