@@ -1,4 +1,3 @@
-import datetime
 import logging
 import os
 import re
@@ -160,14 +159,6 @@ def snapshot_price_data(structured_data):
     if SPREAD_COL in structured_data.columns:
         columns.append(SPREAD_COL)
     return structured_data[columns]
-
-
-def load_short_data(file_name):
-    t = time.time()
-    _log.info("Loading data from %s", file_name)
-    structured_data = pd.read_csv(file_name, index_col=None).reset_index(drop=True)
-    _log.info("Data loaded in %ds", int(time.time() - t))
-    return structured_data, None
 
 
 def split_data(

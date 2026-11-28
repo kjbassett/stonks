@@ -11,7 +11,6 @@ Usage (web UI or direct call)::
 """
 
 import logging
-from typing import Optional
 
 from webrock.decorator import plugin
 

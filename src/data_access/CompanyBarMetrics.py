@@ -28,15 +28,12 @@ it unchanged would leak the future into the training set.
 """
 
 import logging
-from typing import Tuple
-
 import numpy as np
 import pandas as pd
 
 from src.data_access.base_dao import BaseDAO
 from src.data_access.db.async_database import AsyncDatabase
 from src.data_access.DataCompiler import (
-    MAX_THIN_BAR_MINUTES,
     RISK_ADJUSTED_OFFSETS,
     SESSION_BARS_CTE,
     SESSION_BARS_TABLE,

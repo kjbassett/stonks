@@ -1,9 +1,7 @@
 import collections
 import copy
-import datetime
 import logging
 import math
-import os
 from typing import Callable, Optional
 
 _log = logging.getLogger("prediction.nn_model")
@@ -628,16 +626,6 @@ async def train_numerical_model(
         train_loss_history,
         val_loss_history,
     )
-
-
-def save_model(model, model_folder: str = "models", model_name: str = None):
-    if model_name is None:
-        pid = os.getpid()
-        dt = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
-        model_name = f"model_{dt}_{pid}.pth"
-    model_path = os.path.join(model_folder, model_name)
-    torch.save(model.state_dict(), model_path)
-    return model_path
 
 
 def create_model(

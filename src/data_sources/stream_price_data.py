@@ -105,7 +105,7 @@ def _make_bar_handler():
 
 
 async def _safe_close(stream_client: Optional[WebSocketClient]) -> None:
-    """Close the stream client, ignoring errors.
+    """Close the stream client; a failure is logged, not raised.
 
     Args:
         stream_client: Client to close, or None (no-op).
@@ -114,5 +114,5 @@ async def _safe_close(stream_client: Optional[WebSocketClient]) -> None:
         return
     try:
         await stream_client.close()
-    except Exception:
-        pass
+    except Exception as error:  # noqa: BLE001 - closing is best-effort
+        _log.warning("Stream client did not close cleanly: %s", error)

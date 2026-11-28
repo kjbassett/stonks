@@ -5,7 +5,7 @@ import logging
 from massive import RESTClient
 from src.data_access.dao_manager import dao_manager
 from src.data_sources.missing_data import fill_gaps
-from src.utils.project_utilities import config, make_rest_client
+from src.utils.project_utilities import make_rest_client
 from webrock.decorator import plugin
 from webrock.pause import wait_if_paused
 

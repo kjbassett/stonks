@@ -5,7 +5,7 @@ from typing import List
 from massive import RESTClient
 from src.data_access.dao_manager import dao_manager
 from src.utils.market_calendar import earliest_market_time
-from src.utils.project_utilities import call_limiter, config, make_rest_client
+from src.utils.project_utilities import call_limiter, make_rest_client
 from webrock.decorator import plugin
 
 _log = logging.getLogger("data_sources.corporate_actions")

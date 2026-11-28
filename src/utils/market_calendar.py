@@ -95,7 +95,8 @@ def latest_market_time(delay=900):
 
 
 @plugin()
-async def update_market_calendar():
+async def update_market_calendar() -> None:
+    """Store NYSE sessions from the retention cutoff to a week ahead."""
     from src.data_access.dao_manager import dao_manager
 
     earliest = datetime.date.today() - datetime.timedelta(days=config["max_data_age"])
@@ -104,12 +105,3 @@ async def update_market_calendar():
         earliest, latest
     )
 
-
-if __name__ == "__main__":
-    print(get_open_dates(datetime.date(2023, 8, 1), datetime.datetime.today()))
-    print(latest_market_time())
-    calendar = pandas_market_calendars.get_calendar("NYSE")
-    calendar = calendar.schedule(
-        start_date=datetime.date(2021, 11, 22), end_date=datetime.date(2021, 11, 22)
-    )
-    print(calendar)
