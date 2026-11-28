@@ -1,5 +1,7 @@
-import asyncpraw
 import logging
+from typing import List
+
+import asyncpraw
 from src.data_access.dao_manager import dao_manager
 from src.utils.project_utilities import config
 from webrock.decorator import plugin
@@ -9,7 +11,8 @@ _log = logging.getLogger("data_sources.reddit")
 reddit_dao = dao_manager.get_dao("Reddit")
 
 
-async def fetch_posts_and_comments(reddit, subreddits):
+async def fetch_posts_and_comments(reddit: asyncpraw.Reddit, subreddits: List[str]) -> None:
+    """Save the past hour's top posts across subreddits, with two layers of comments."""
     subreddits = await reddit.subreddit("+".join(subreddits))
     i = 0
     async for submission in subreddits.top(time_filter="hour"):
@@ -28,7 +31,8 @@ async def fetch_posts_and_comments(reddit, subreddits):
         await save_data(data)
 
 
-async def save_data(data):
+async def save_data(data: list) -> None:
+    """Upsert one post (first item) and its comments into the Reddit table."""
     params = []
     await data[0].subreddit.load()
     sub = data[0].subreddit.display_name
@@ -53,10 +57,8 @@ async def save_data(data):
 
 
 @plugin()
-async def main():
-    """
-    test docstring
-    """
+async def main() -> None:
+    """Fetch the past hour's top posts from the stock subreddits."""
     subs = ["wallstreetbets", "stocks", "StockMarket", "investing"]
 
     reddit = asyncpraw.Reddit(

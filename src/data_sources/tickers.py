@@ -5,6 +5,7 @@ import pandas as pd
 from async_lru import alru_cache
 from massive import RESTClient
 from massive.exceptions import BadResponse
+from massive.rest.models import TickerDetails
 from src.data_access.dao_manager import dao_manager
 from src.utils.project_utilities import call_limiter, make_rest_client
 from webrock.decorator import plugin
@@ -14,7 +15,7 @@ _log = logging.getLogger("data_sources.tickers")
 _UPDATE_COLS = ["name", "industry_id", "ticker_type_id", "primary_exchange"]
 
 
-def convert_result(result) -> dict:
+def convert_result(result: TickerDetails) -> dict:
     """Flatten a TickerDetails object into a Company row dict.
 
     Args:
@@ -33,7 +34,7 @@ def convert_result(result) -> dict:
     }
 
 
-async def fetch_and_update(client: RESTClient, row):
+async def fetch_and_update(client: RESTClient, row: pd.Series) -> None:
     """Fetch ticker details for one company and upsert into Company table.
 
     Deletes the company row if Massive reports it as not found.
@@ -60,7 +61,7 @@ async def fetch_and_update(client: RESTClient, row):
 
 
 @plugin()
-async def update_companies(symbols: str = ""):
+async def update_companies(symbols: str = "") -> None:
     """Refresh Company rows with latest data from the Massive reference API.
 
     Only processes companies that have at least one null column.
@@ -88,7 +89,7 @@ async def get_or_create_company(
     name: str = None,
     industry_id: str = None,
     ticker_type_id: str = None,
-):
+) -> int:
     """Return the database ID for a company, creating it if necessary.
 
     Args:

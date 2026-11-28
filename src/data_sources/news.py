@@ -16,7 +16,7 @@ news = dao_manager.get_dao("News")
 nc_link = dao_manager.get_dao("NewsCompanyLink")
 
 
-async def _get_data(client: RESTClient, symbol: str, start: int, end: int):
+async def _get_data(client: RESTClient, symbol: str, start: int, end: int) -> list:
     """Fetch news articles for a symbol over a time range.
 
     Args:
@@ -90,7 +90,7 @@ async def save_data(company_id: int, data: list) -> int:
 
 
 @plugin()
-async def fill_missing(companies: str = ""):
+async def fill_missing(companies: str = "") -> None:
     """Fill gaps in News by fetching missing articles from Massive.
 
     Args:
@@ -113,7 +113,7 @@ async def fill_missing(companies: str = ""):
 
 
 @plugin()
-async def query_api(symbol: str, start: int, end: int):
+async def query_api(symbol: str, start: int, end: int) -> list:
     """Fetch news articles directly from the Massive API for inspection.
 
     Args:

@@ -2,12 +2,13 @@ import asyncio
 import datetime
 from functools import partial
 import logging
-from typing import Callable, Optional
+from typing import Callable, List, Optional
 
 _log = logging.getLogger("data_sources.missing_data")
 
 import pandas as pd
 from httpx import ReadTimeout
+from massive import RESTClient
 from src.data_access.dao_manager import dao_manager
 from src.utils.market_calendar import (
     earliest_market_time,
@@ -24,7 +25,17 @@ cmp = dao_manager.get_dao("Company")
 
 async def find_gaps(
     current_data: pd.DataFrame, min_gap_size: int, adjust_for_market_hours: bool
-):
+) -> pd.DataFrame:
+    """Find stretches with no rows between the retention cutoff and now.
+
+    Args:
+        current_data: Existing rows, with a timestamp column.
+        min_gap_size: Shortest gap reported, in seconds.
+        adjust_for_market_hours: Don't count time the market was closed.
+
+    Returns:
+        One row per gap, with start and end timestamps.
+    """
     # add dummy timestamps and end of time range to get all gaps
     ends = [earliest_market_time(), latest_market_time()]
     # TODO is it faster to test if there are gaps on the ends before concat?
@@ -87,7 +98,19 @@ async def find_gaps(
     return gaps
 
 
-def adjust_gap(open_dates, row):
+def adjust_gap(open_dates: pd.Series, row: pd.Series) -> float:
+    """Shrink a gap spanning days by the hours the market was closed.
+
+    Args:
+        open_dates: Sorted dates the market was open.
+        row: A gap with gap, days_apart, date and prev_date.
+
+    Returns:
+        The gap in seconds, closed time removed.
+
+    Raises:
+        ValueError: If the gap's first day was not a market day.
+    """
     if row["days_apart"] == 0:
         return row["gap"]
 
@@ -108,7 +131,20 @@ def adjust_gap(open_dates, row):
     return row["gap"]
 
 
-async def filter_out_past_queries(table, gaps, company_id, min_market_ts):
+async def filter_out_past_queries(
+    table: str, gaps: pd.DataFrame, company_id: int, min_market_ts: int
+) -> List[dict]:
+    """Remove the parts of each gap that an earlier API query already covered.
+
+    Args:
+        table: Data table; its attempts live in <table>AttemptedQueries.
+        gaps: Gaps with start and end.
+        company_id: Company the gaps belong to.
+        min_market_ts: Ignore attempts that ended before this.
+
+    Returns:
+        The uncovered parts, as {"start", "end"} dicts.
+    """
     past_query_table = table + "AttemptedQueries"
     # Check if gap already in corresponding gap table
     # ptq = previously tried queries
@@ -156,13 +192,23 @@ async def filter_out_past_queries(table, gaps, company_id, min_market_ts):
 
 
 async def fill_gap(
-    client,
-    table,
-    get_data_func,
-    save_data_func: callable,
+    client: RESTClient,
+    table: str,
+    get_data_func: Callable,
+    save_data_func: Callable,
     cpy: pd.Series,
     gap: dict,
-):
+) -> None:
+    """Fetch one gap from the API, save what comes back, and record the attempt.
+
+    Args:
+        client: Massive REST client.
+        table: Data table; the attempt is recorded in <table>AttemptedQueries.
+        get_data_func: Fetches (client, symbol, start, end) from the API.
+        save_data_func: Saves (company_id, data).
+        cpy: The company row, with id and symbol.
+        gap: {"start", "end"} timestamps.
+    """
     async with call_limiter:
         now = datetime.datetime.now().timestamp()
         latest_api_ts = (
@@ -187,7 +233,8 @@ async def fill_gap(
         await dao_manager.get_dao(ptq_table).insert((cpy["id"], start, end))
 
 
-def break_large_gaps(gaps, max_gap_size):
+def break_large_gaps(gaps: List[dict], max_gap_size: int) -> List[dict]:
+    """Split each gap into pieces of at most max_gap_size seconds."""
     new_gaps = []
     for gap in gaps:
         s = gap["start"]
@@ -198,17 +245,31 @@ def break_large_gaps(gaps, max_gap_size):
 
 
 async def fill_gaps(
-    client,
+    client: RESTClient,
     table: str,
-    load_data_func: callable,
-    get_data_func: callable,
-    save_data_func: callable,
+    load_data_func: Callable,
+    get_data_func: Callable,
+    save_data_func: Callable,
     companies: str = "",
     min_gap_size: int = 1800,
     max_gap_size: int = 0,
     adjust_for_market_hours: bool = False,
     pause_check: Optional[Callable] = None,
-):
+) -> None:
+    """Find and fill every gap in table, company by company.
+
+    Args:
+        client: Massive REST client.
+        table: Data table, e.g. "TradingData" or "News".
+        load_data_func: Reads (company_id, min_timestamp) existing rows.
+        get_data_func: Fetches (client, symbol, start, end) from the API.
+        save_data_func: Saves (company_id, data).
+        companies: Comma-separated symbols, "watchlist", or empty for all.
+        min_gap_size: Shortest gap filled, in seconds.
+        max_gap_size: Split gaps longer than this. 0 = never split.
+        adjust_for_market_hours: Don't count closed-market time towards a gap.
+        pause_check: Awaited before each company, to honour a pause.
+    """
     if companies == WATCHLIST_KEYWORD:
         from src.data_sources.watchlist import get_watchlist_and_held_symbols
         symbols = await get_watchlist_and_held_symbols()

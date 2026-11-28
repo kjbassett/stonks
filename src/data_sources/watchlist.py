@@ -3,6 +3,7 @@ import time
 from typing import List, Optional
 
 from src.data_access.dao_manager import dao_manager
+from src.trading.brokers.base_broker import BaseBroker
 from src.utils.project_utilities import config
 from webrock.decorator import plugin
 
@@ -57,7 +58,7 @@ async def get_watchlist_symbols() -> List[str]:
     return await watchlist_dao.get_symbols()
 
 
-async def get_watchlist_and_held_symbols(broker=None) -> List[str]:
+async def get_watchlist_and_held_symbols(broker: Optional[BaseBroker] = None) -> List[str]:
     """Return watchlist symbols unioned with any symbols that have an open position.
 
     Held symbols are always included so sell recommendations are generated even

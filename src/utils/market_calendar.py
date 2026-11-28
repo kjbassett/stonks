@@ -7,12 +7,14 @@ from src.utils.project_utilities import config
 from webrock.decorator import plugin
 
 
-def get_min_date():
+def get_min_date() -> pd.Timestamp:
+    """First market day inside the retention window (config max_data_age)."""
     earliest = datetime.date.today() - datetime.timedelta(days=config["max_data_age"])
     return market_date_delta(earliest)
 
 
-def is_open(date):
+def is_open(date: datetime.date) -> bool:
+    """Report whether the NYSE has a session on date."""
     if date.weekday() > 4:
         return False
     cal = pandas_market_calendars.get_calendar("NYSE")
@@ -39,7 +41,7 @@ def is_currently_open() -> bool:
 
 
 @cache
-def market_date_delta(date: datetime.datetime, n: int = 0):
+def market_date_delta(date: datetime.datetime, n: int = 0) -> pd.Timestamp:
     """
     Calculates the date that is n days of the market being open after date.
     If n is 0, return the next day that the market is open, including date.
@@ -65,26 +67,35 @@ def market_date_delta(date: datetime.datetime, n: int = 0):
         return cal.index[0]
 
 
-def last_open_date():
+def last_open_date() -> pd.Timestamp:
+    """The latest market day whose data should be complete, rolling over at 4am."""
     if datetime.datetime.now().hour < 4:
         return market_date_delta(datetime.datetime.today(), -1)
     return market_date_delta(datetime.datetime.today() + datetime.timedelta(days=1), -1)
 
 
-def get_open_dates(start, end):
+def get_open_dates(start: datetime.date, end: datetime.date) -> pd.Series:
+    """NYSE session dates from start to end, in order."""
     cal = pandas_market_calendars.get_calendar("NYSE")
     cal = cal.schedule(start_date=start, end_date=end)
     cal = pd.Series(cal.index).dt.date
     return cal
 
 
-def earliest_market_time():
+def earliest_market_time() -> int:
+    """Unix time of 4am on the first market day in the retention window."""
     min_date = get_min_date()
     min_time = datetime.datetime.combine(min_date, datetime.time(4, 0, 0))
     return int(min_time.timestamp())
 
 
-def latest_market_time(delay=900):
+def latest_market_time(delay: int = 900) -> int:
+    """Latest unix time the API should have data for.
+
+    Args:
+        delay: How far the API runs behind real time, in seconds. Five more
+            minutes are allowed on top.
+    """
     # data delayed by 15 minutes, extra 5 minutes buffer
     lmt1 = datetime.datetime.now().timestamp() - delay - 300
 

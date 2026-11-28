@@ -7,6 +7,7 @@ from typing import Any, Dict, List, Union
 import pandas as pd
 from massive import RESTClient
 from massive.exceptions import BadResponse
+from massive.rest.models import TickerDetails
 
 from src.data_access.dao_manager import dao_manager
 from src.utils.project_utilities import make_rest_client
@@ -20,7 +21,7 @@ _CONCURRENCY = 3
 _REQUEST_SEMAPHORE = asyncio.Semaphore(_CONCURRENCY)
 
 
-def _extract_row(symbol: str, result) -> Dict[str, Any]:
+def _extract_row(symbol: str, result: TickerDetails) -> Dict[str, Any]:
     """Flatten one Massive TickerDetails object into a screening row.
 
     Args:

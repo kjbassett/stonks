@@ -14,7 +14,7 @@ _log = logging.getLogger("data_sources.market")
 FILL_MISSING_PLUGIN_ID = "src.data_sources.market.fill_missing"
 
 
-async def _get_data(client: RESTClient, symbol: str, start: int, end: int):
+async def _get_data(client: RESTClient, symbol: str, start: int, end: int) -> list:
     """Fetch minute aggregate bars for a symbol over a time range.
 
     Args:
@@ -70,7 +70,7 @@ async def save_data(company_id: int, data: list) -> int:
 
 
 @plugin()
-async def fill_missing(companies: str = ""):
+async def fill_missing(companies: str = "") -> None:
     """Fill gaps in TradingData by fetching missing minute bars from Massive.
 
     Args:
@@ -93,7 +93,7 @@ async def fill_missing(companies: str = ""):
 
 
 @plugin()
-async def query_api(symbol: str, start: int, end: int):
+async def query_api(symbol: str, start: int, end: int) -> list:
     """Fetch aggregate bars directly from the Massive API for inspection.
 
     Args:

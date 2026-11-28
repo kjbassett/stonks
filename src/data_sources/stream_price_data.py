@@ -1,6 +1,6 @@
 import asyncio
 import logging
-from typing import List, Optional
+from typing import Awaitable, Callable, List, Optional
 
 from massive import WebSocketClient
 from massive.websocket.models import EquityAgg, Feed, Market
@@ -70,7 +70,7 @@ async def _resolve_symbols(symbols_param: str) -> List[str]:
     return [s.strip().upper() for s in symbols_param.split(",") if s.strip()]
 
 
-def _make_bar_handler():
+def _make_bar_handler() -> Callable[[list], Awaitable[None]]:
     """Return an async handler that stores Massive minute bars to TradingData.
 
     Returns:

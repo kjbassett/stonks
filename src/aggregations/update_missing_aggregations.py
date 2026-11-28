@@ -1,13 +1,16 @@
 import asyncio
 import logging
 from datetime import datetime
-from typing import List
+from typing import TYPE_CHECKING, List
 
 import pandas as pd
 from webrock.decorator import plugin
 from webrock.pause import wait_if_paused
 
 from src.utils.market_calendar import earliest_market_time
+
+if TYPE_CHECKING:  # dao_manager's modules load after aggregations/
+    from src.data_access.TradingDataAggregation import TradingDataAggregation
 
 _log = logging.getLogger("aggregations.update")
 
@@ -81,7 +84,7 @@ def _split_chunks(companies: pd.DataFrame, companies_per_query: int) -> List[pd.
 
 
 async def _process_chunk(
-    tda,
+    tda: "TradingDataAggregation",
     chunk: pd.DataFrame,
     earliest_timestamp: int,
     window: int,
