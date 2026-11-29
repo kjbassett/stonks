@@ -8,6 +8,15 @@ class News(BaseDAO):
     def __init__(self, db: AsyncDatabase):
         super().__init__(db, "News")
 
+    async def init2(self) -> None:
+        """Add the event_type column to databases created before it existed."""
+        columns = await self.db.execute_query("PRAGMA table_info(News)", query_type="SELECT")
+        if columns and "event_type" not in {row[1] for row in columns}:
+            await self.db.execute_query(
+                "ALTER TABLE News ADD COLUMN event_type TEXT", query_type="INSERT"
+            )
+        await super().init2()
+
     async def get_timestamps_by_company(
         self, company_id: int, min_timestamp: int = 0
     ) -> pd.DataFrame:

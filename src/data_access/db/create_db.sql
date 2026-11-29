@@ -106,6 +106,7 @@ CREATE TABLE News (
   timestamp INTEGER,
   title TEXT,
   body TEXT,
+  event_type TEXT,
   UNIQUE (source, title, timestamp)
 );
 
