@@ -91,8 +91,9 @@ BENCHMARK_GENE_NAME = "naive_benchmark"
 # Distinct data pipelines the search may cost. Each is a full DataCompiler
 # query -- measured at ~250s on a 180-day window -- plus its own preprocessing
 # and its own spill to disk, so this is the binding constraint on how wide the
-# early genes can be opened.
-MAX_DATA_PIPELINES = 32
+# early genes can be opened. Raised from 32 for the news feature genes: organisms
+# already rarely shared a pipeline, so cost per organism is unchanged.
+MAX_DATA_PIPELINES = 32 * 144
 
 
 def _data_pipeline_combinations(model_space, hyperparam_space) -> int:

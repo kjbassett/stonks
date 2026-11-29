@@ -143,6 +143,37 @@ class TestIgnoreColsToleratesAbsentColumns(unittest.TestCase):
         out = filter_out_missing_data(self.frame(), 0.9, ignore_cols=None)
         self.assertEqual(len(out), 2)
 
+    def news_frame(self, num_news: int) -> pd.DataFrame:
+        """Rows whose only nulls are in empty news slots beyond the first."""
+        frame = self.frame().assign(feature=[1.0, 2.0])
+        for slot in range(1, num_news + 1):
+            frame[f"news{slot}_id"] = ["a", None] if slot == 1 else [None, None]
+            frame[f"news{slot}_age"] = [5.0, None] if slot == 1 else [None, None]
+        return frame
+
+    def test_empty_slots_never_drop_a_row_for_any_num_news(self):
+        for num_news in (1, 2, 3):
+            with self.subTest(num_news=num_news):
+                out = filter_out_missing_data(
+                    self.news_frame(num_news), 0.0, ignore_cols=["symbol", "timestamp"],
+                    no_tolerance_cols=["target"], ignore_col_prefixes=["news"])
+                self.assertEqual(len(out), 2)
+
+    def test_prefixed_columns_are_kept_in_the_output(self):
+        out = filter_out_missing_data(
+            self.news_frame(2), 0.0, ignore_col_prefixes=["news"])
+        self.assertIn("news2_age", out.columns)
+
+    def test_without_the_prefix_empty_slots_drop_rows(self):
+        # Arrange - invalid setup the prefix exists to prevent.
+        out = filter_out_missing_data(self.news_frame(2), 0.0, ignore_cols=["symbol"])
+        # Assert
+        self.assertEqual(len(out), 0)
+
+    def test_a_prefix_matching_nothing_changes_nothing(self):
+        out = filter_out_missing_data(self.frame(), 0.9, ignore_col_prefixes=["zzz"])
+        self.assertEqual(len(out), 2)
+
 
 class TestEmbeddingLookupRoundTrip(unittest.TestCase):
     """A run with no news still has to be able to save itself.

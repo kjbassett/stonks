@@ -10,6 +10,7 @@ import torch
 from missforest import MissForest
 from sklearn.preprocessing import OneHotEncoder
 from src.data_access.dao_manager import dao_manager
+from src.data_access.news_features import NewsFeatureOptions
 
 _NEWS_ID_PAT = re.compile(r"^news\d+_id$")
 _log = logging.getLogger("prediction.pipeline")
@@ -36,6 +37,11 @@ async def load_data(
     include_market_context: bool = True,
     include_industry_context: bool = True,
     target_type: str = "return",
+    include_news_source: bool = False,
+    include_news_attention: bool = False,
+    include_event_types: bool = False,
+    include_sentiment_aggregates: bool = False,
+    news_feature_window: int = 24 * 60 * 60,
 ) -> tuple:
     """Load structured trading data and pre-computed news embeddings.
 
@@ -71,6 +77,11 @@ async def load_data(
         target_type: 'return' for a raw percentage move, or 'risk_adjusted' to
             divide it by the company's own trailing volatility over the same
             horizon, so the model predicts a move in sigmas rather than percent.
+        include_news_source: Per-article relevance and source.
+        include_news_attention: News count, spike and per-article novelty.
+        include_event_types: Per-article event type and counts per type.
+        include_sentiment_aggregates: Sentiment mean, std, change and level.
+        news_feature_window: Seconds the news counts and sentiment span.
 
     Returns:
         Tuple of (structured_data, embedding_lookup, raw_price_data).
@@ -107,6 +118,10 @@ async def load_data(
         include_market_context=include_market_context,
         include_industry_context=include_industry_context,
         target_type=target_type,
+        news_features=NewsFeatureOptions(
+            include_news_source, include_news_attention, include_event_types,
+            include_sentiment_aggregates, news_feature_window, embedding_model_name,
+        ),
     )
     if num_news > 0:
         news_id_cols = [c for c in structured_data.columns if _NEWS_ID_PAT.match(c)]
@@ -244,6 +259,7 @@ def filter_out_missing_data(
     missing_data_threshold: float,
     ignore_cols: Optional[List[str]] = None,
     no_tolerance_cols: Optional[List[str]] = None,
+    ignore_col_prefixes: Optional[List[str]] = None,
 ) -> pd.DataFrame:
     """Drop rows missing too many values, or any value in a strict column.
 
@@ -253,6 +269,7 @@ def filter_out_missing_data(
             its columns.
         ignore_cols: Columns left out of that fraction. Absent ones are skipped.
         no_tolerance_cols: Columns where any missing value drops the row.
+        ignore_col_prefixes: Also ignore every column starting with one of these.
 
     Returns:
         The filtered frame.
@@ -266,6 +283,10 @@ def filter_out_missing_data(
     # organism has them. no_tolerance_cols stays strict below: a column whose
     # nulls must drop a row is one the caller is asserting exists.
     ignore_cols = [c for c in ignore_cols if c in structured_data.columns]
+    ignore_cols += [
+        c for c in structured_data.columns
+        if c not in ignore_cols and c.startswith(tuple(ignore_col_prefixes or ()))
+    ]
 
     # filter out rows if the percentage of missing values is above the threshold
     ignore_df = structured_data[ignore_cols]

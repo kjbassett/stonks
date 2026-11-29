@@ -461,12 +461,16 @@ def create_model_space(max_timestamp: int, min_timestamp: int) -> Tuple[list, di
         "num_windows": DiscreteOrdinal(
             [3, 6]  # [5, 10, 15]
         ),  # number of points in time behind current row to compare for trends
-        # Was pinned to 0 because the SQL news join took most of a day per
-        # pipeline. News is now attached in pandas: 2s on 180 days of the
-        # watchlist. Pinned to 1 because require_news needs a news column.
+        # At least 1: require_news needs a news column.
         "num_news": DiscreteOrdinal(
-            [1]  # [0, 1]
+            [1, 2, 3]
         ),  # number of news articles previous to the current row to include
+        # News feature groups, each switchable so a run shows which ones help.
+        "include_news_source": DiscreteOrdinal([False, True]),
+        "include_news_attention": DiscreteOrdinal([False, True]),
+        "include_event_types": DiscreteOrdinal([False, True]),
+        "include_sentiment_aggregates": DiscreteOrdinal([False, True]),
+        "news_feature_window": DiscreteOrdinal([6 * 60 * 60, 24 * 60 * 60, 72 * 60 * 60]),
         # PINNED-EARLY GENE. Train only on bars with an article inside
         # news_history_threshold. At 24h that is 43% of watchlist bars; across
         # all companies it was 2.8%, which is why news never registered. Pinned
@@ -697,6 +701,11 @@ def create_model_space(max_timestamp: int, min_timestamp: int) -> Tuple[list, di
                     "num_windows": "num_windows",
                     "num_news": "num_news",
                     "news_history_threshold": "news_history_threshold",
+                    "include_news_source": "include_news_source",
+                    "include_news_attention": "include_news_attention",
+                    "include_event_types": "include_event_types",
+                    "include_sentiment_aggregates": "include_sentiment_aggregates",
+                    "news_feature_window": "news_feature_window",
                     "target_offset": "target_offset",
                     "target_type": "target_type",
                     "include_close_ratio": "include_close_ratio",
@@ -731,6 +740,11 @@ def create_model_space(max_timestamp: int, min_timestamp: int) -> Tuple[list, di
                     "num_windows": "num_windows",
                     "num_news": "num_news",
                     "news_history_threshold": "news_history_threshold",
+                    "include_news_source": "include_news_source",
+                    "include_news_attention": "include_news_attention",
+                    "include_event_types": "include_event_types",
+                    "include_sentiment_aggregates": "include_sentiment_aggregates",
+                    "news_feature_window": "news_feature_window",
                     "include_target": False,
                     "include_close_ratio": "include_close_ratio",
                     "include_cv_close_ratio": "include_cv_close_ratio",
@@ -793,12 +807,9 @@ def create_model_space(max_timestamp: int, min_timestamp: int) -> Tuple[list, di
                 "func": filter_out_missing_data,
                 "args": ["structured_data", "missing_data_%_threshold"],
                 "kwargs": {
-                    # news1_* coupled to num_news being pinned to 1 (DiscreteOrdinal([1])
-                    # above) — a missing article in the trailing news_history_threshold
-                    # is normal/expected, not a data-quality problem, so it shouldn't
-                    # count against a row's missing-data ratio. Revisit if num_news is
-                    # ever unpinned to explore values > 1.
-                    "ignore_cols": ["symbol", "timestamp", "news1_id", "news1_sentiment", "news1_age"],
+                    # An empty news slot is expected, not missing data.
+                    "ignore_cols": ["symbol", "timestamp"],
+                    "ignore_col_prefixes": ["news"],
                     "no_tolerance_cols": ["symbol", "timestamp", "target"],
                 },
                 "outputs": "structured_data",
@@ -807,7 +818,8 @@ def create_model_space(max_timestamp: int, min_timestamp: int) -> Tuple[list, di
                 "func": filter_out_missing_data,
                 "args": ["structured_data", "missing_data_%_threshold"],
                 "kwargs": {
-                    "ignore_cols": ["symbol", "timestamp", "news1_id", "news1_sentiment", "news1_age"],
+                    "ignore_cols": ["symbol", "timestamp"],
+                    "ignore_col_prefixes": ["news"],
                     "no_tolerance_cols": ["symbol", "timestamp"],
                 },
                 "outputs": "structured_data",
