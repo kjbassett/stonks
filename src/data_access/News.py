@@ -2,6 +2,19 @@ import pandas as pd
 
 from src.data_access.base_dao import BaseDAO
 from src.data_access.db.async_database import AsyncDatabase
+from src.utils.project_utilities import config
+
+# Tables holding rows keyed by an article id, children first.
+_ARTICLE_TABLES = (("NewsCompanyLink", "news_id"), ("NewsEmbedding", "news_id"), ("News", "id"))
+_DELETE_CHUNK = 500
+
+
+def is_english(text: str | None) -> bool:
+    """Whether enough of text is ASCII to be English. Translations of a release fail it."""
+    if not text:
+        return True
+    ascii_count = sum(char.isascii() for char in text)
+    return ascii_count / len(text) >= config["news"]["min_ascii_share"]
 
 
 class News(BaseDAO):
@@ -33,8 +46,27 @@ class News(BaseDAO):
         )
         return data
 
+    async def delete_non_english(self) -> int:
+        """Delete articles whose title fails is_english, with their links and embeddings.
+
+        Returns:
+            Number of articles deleted.
+        """
+        rows = await self.db.execute_query("SELECT id, title FROM News", query_type="SELECT")
+        ids = [news_id for news_id, title in rows if not is_english(title)]
+        for start in range(0, len(ids), _DELETE_CHUNK):
+            chunk = ids[start:start + _DELETE_CHUNK]
+            placeholders = ",".join("?" * len(chunk))
+            for table, column in _ARTICLE_TABLES:
+                await self.db.execute_query(
+                    f"DELETE FROM {table} WHERE {column} IN ({placeholders})",
+                    tuple(chunk), query_type="DELETE",
+                )
+        return len(ids)
+
     async def clean_data(self, min_timestamp: int) -> None:
-        """Delete articles older than min_timestamp, links to disabled companies, and orphaned articles."""
+        """Delete non-English, old and orphaned articles, and links to disabled companies."""
+        await self.delete_non_english()
         # Delete items from linking table for companies with ticker type having enabled = 0
         query = """DELETE FROM NewsCompanyLink WHERE company_id IN (
             SELECT Company.id

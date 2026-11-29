@@ -6,6 +6,7 @@ _log = logging.getLogger("data_sources.news")
 
 from massive import RESTClient
 from src.data_access.dao_manager import dao_manager
+from src.data_access.News import is_english
 from src.data_sources.missing_data import fill_gaps
 from src.data_sources.tickers import get_or_create_company
 from src.utils.project_utilities import make_rest_client
@@ -54,7 +55,7 @@ async def save_data(company_id: int, data: list) -> int:
     """
     news_data = []
     n_c_link_data = []
-    for d in data:
+    for d in [article for article in data if is_english(article.title)]:
         news_data.append(
             {
                 "id": d.id,

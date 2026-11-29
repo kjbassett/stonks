@@ -5,7 +5,7 @@ import tempfile
 import unittest
 
 from src.data_access.db.async_database import AsyncDatabase
-from src.data_access.News import News
+from src.data_access.News import News, is_english
 
 _OLD_NEWS_SCHEMA = """
 CREATE TABLE News (
@@ -62,6 +62,80 @@ class TestEventTypeMigration(_NewsDbTestCase):
         await self.dao.init2()
         # Assert
         self.assertFalse(await self.dao.table_exists())
+
+
+class TestIsEnglish(unittest.TestCase):
+    def test_an_english_title_passes(self):
+        self.assertTrue(is_english("Bitget launches Stock+ for crypto-native investors"))
+
+    def test_a_chinese_translation_fails(self):
+        self.assertFalse(is_english("Bitget 推出 Stock+，为加密货币原生投资者带来真实美股"))
+
+    def test_exactly_the_threshold_passes(self):
+        # Arrange - 9 ASCII characters out of 10.
+        title = "abcdefghi" + "é"
+        # Act / Assert
+        self.assertTrue(is_english(title))
+
+    def test_just_below_the_threshold_fails(self):
+        self.assertFalse(is_english("abcdefgh" + "éé"))
+
+    def test_an_empty_or_missing_title_is_kept(self):
+        self.assertTrue(is_english(""))
+        self.assertTrue(is_english(None))
+
+
+class TestDeleteNonEnglish(_NewsDbTestCase):
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        await self.dao.init2()
+        await self.db.execute_query(
+            "CREATE TABLE NewsCompanyLink (company_id INTEGER, news_id TEXT)", query_type="INSERT"
+        )
+        await self.db.execute_query(
+            "CREATE TABLE NewsEmbedding (news_id TEXT, model TEXT, embedding BLOB)",
+            query_type="INSERT",
+        )
+
+    async def _add_article(self, news_id: str, title: str) -> None:
+        await self.db.execute_query(
+            "INSERT INTO News (id, source, timestamp, title, body) VALUES (?, 's', 1, ?, '')",
+            (news_id, title), query_type="INSERT",
+        )
+        await self.db.execute_query(
+            "INSERT INTO NewsCompanyLink VALUES (1, ?)", (news_id,), query_type="INSERT"
+        )
+        await self.db.execute_query(
+            "INSERT INTO NewsEmbedding VALUES (?, 'm', x'00')", (news_id,), query_type="INSERT"
+        )
+
+    async def _ids(self, table: str, column: str) -> set:
+        rows = await self.db.execute_query(f"SELECT {column} FROM {table}", query_type="SELECT")
+        return {row[0] for row in rows}
+
+    async def test_translations_go_with_their_links_and_embeddings(self):
+        # Arrange
+        await self._add_article("en", "Bitget launches Stock+")
+        await self._add_article("ko", "Bitget, 암호화폐 업계 최초로 미국 주식 옵션 거래 서비스 출시")
+        # Act
+        deleted = await self.dao.delete_non_english()
+        # Assert
+        self.assertEqual(deleted, 1)
+        self.assertEqual(await self._ids("News", "id"), {"en"})
+        self.assertEqual(await self._ids("NewsCompanyLink", "news_id"), {"en"})
+        self.assertEqual(await self._ids("NewsEmbedding", "news_id"), {"en"})
+
+    async def test_an_all_english_table_is_untouched(self):
+        # Arrange
+        await self._add_article("a", "Earnings beat")
+        # Act
+        deleted = await self.dao.delete_non_english()
+        # Assert
+        self.assertEqual(deleted, 0)
+        self.assertEqual(await self._ids("News", "id"), {"a"})
+
+    async def test_an_empty_table_deletes_nothing(self):
+        self.assertEqual(await self.dao.delete_non_english(), 0)
 
 
 if __name__ == "__main__":
