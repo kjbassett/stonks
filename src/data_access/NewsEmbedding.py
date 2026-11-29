@@ -6,6 +6,8 @@ from src.data_access.base_dao import BaseDAO
 from src.data_access.db.async_database import AsyncDatabase
 
 _EMBEDDING_DTYPE = np.float32
+# Under SQLite's bound-parameter limit (32766).
+_MAX_IDS_PER_QUERY = 30_000
 
 
 class NewsEmbedding(BaseDAO):
@@ -26,17 +28,19 @@ class NewsEmbedding(BaseDAO):
         Returns:
             Dict mapping news_id -> numpy array (float32).
         """
-        if not news_ids:
-            return {}
-        placeholders = ",".join("?" * len(news_ids))
-        query = (
-            f"SELECT news_id, embedding FROM NewsEmbedding"
-            f" WHERE model = ? AND news_id IN ({placeholders})"
-        )
-        rows = await self.db.execute_query(query, (model, *news_ids))
-        return {
-            row[0]: np.frombuffer(row[1], dtype=_EMBEDDING_DTYPE) for row in rows
-        }
+        embeddings = {}
+        for start in range(0, len(news_ids), _MAX_IDS_PER_QUERY):
+            chunk = news_ids[start:start + _MAX_IDS_PER_QUERY]
+            placeholders = ",".join("?" * len(chunk))
+            query = (
+                f"SELECT news_id, embedding FROM NewsEmbedding"
+                f" WHERE model = ? AND news_id IN ({placeholders})"
+            )
+            rows = await self.db.execute_query(query, (model, *chunk))
+            embeddings.update(
+                (row[0], np.frombuffer(row[1], dtype=_EMBEDDING_DTYPE)) for row in rows
+            )
+        return embeddings
 
     async def insert_embedding(
         self, news_id: str, model: str, embedding: np.ndarray

@@ -1,0 +1,131 @@
+"""Unit tests for the per-bar news window features and article novelty."""
+
+import unittest
+from unittest.mock import patch
+
+import numpy as np
+import pandas as pd
+
+from src.data_access import news_features
+from src.data_access.news_features import (
+    ARTICLE_ORDER,
+    DAY_SECONDS,
+    NewsFeatureOptions,
+    article_novelty,
+    history_needed,
+    window_features,
+    window_sums,
+)
+
+CONFIG = {"news_features": {"baseline_days": 10, "novelty_lookback_days": 7,
+                            "sentiment_change_lag_hours": 72}}
+
+
+def make_news(rows: list) -> pd.DataFrame:
+    """Articles as (symbol, news_id, news_timestamp), sorted the way callers sort them."""
+    frame = pd.DataFrame(rows, columns=["symbol", "news_id", "news_timestamp"])
+    return frame.sort_values(ARTICLE_ORDER).reset_index(drop=True)
+
+
+def make_bars(rows: list) -> pd.DataFrame:
+    return pd.DataFrame(rows, columns=["symbol", "timestamp"])
+
+
+class _ConfigTestCase(unittest.TestCase):
+    def setUp(self):
+        patcher = patch.object(news_features, "config", CONFIG)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+
+class TestWindowSums(unittest.TestCase):
+    def test_counts_articles_in_the_half_open_window(self):
+        # Arrange - the window is (900, 1000]: 900 is out, 1000 is in.
+        news = make_news([["A", "a", 900], ["A", "b", 950], ["A", "c", 1000], ["A", "d", 1001]])
+        bars = make_bars([["A", 1000]])
+        # Act
+        sums = window_sums(bars, news, np.ones((4, 1)), 100)
+        # Assert
+        self.assertEqual(sums[0, 0], 2)
+
+    def test_each_symbol_only_sees_its_own_articles(self):
+        # Arrange
+        news = make_news([["A", "a", 990], ["B", "b", 995], ["B", "c", 996]])
+        bars = make_bars([["B", 1000], ["A", 1000]])
+        # Act
+        sums = window_sums(bars, news, np.ones((3, 1)), 100)
+        # Assert - bar order kept
+        self.assertEqual(sums[:, 0].tolist(), [2, 1])
+
+    def test_a_symbol_with_no_news_sums_to_zero(self):
+        news = make_news([["A", "a", 990]])
+        sums = window_sums(make_bars([["Z", 1000]]), news, np.ones((1, 1)), 100)
+        self.assertEqual(sums[0, 0], 0)
+
+    def test_no_bars_gives_no_rows(self):
+        sums = window_sums(make_bars([]), make_news([["A", "a", 1]]), np.ones((1, 2)), 100)
+        self.assertEqual(sums.shape, (0, 2))
+
+
+class TestAttentionFeatures(_ConfigTestCase):
+    def test_count_and_spike(self):
+        # Arrange - 2 articles today, 5 over a 10-day baseline: 0.5 a day expected.
+        now = 20 * DAY_SECONDS
+        news = make_news([["A", str(i), now - DAY_SECONDS * day]
+                          for i, day in enumerate([0.1, 0.5, 3, 5, 8])])
+        options = NewsFeatureOptions(include_attention=True, window=DAY_SECONDS)
+        # Act
+        columns = window_features(make_bars([["A", now]]), news, options)
+        # Assert
+        self.assertEqual(columns["news_count"][0], 2)
+        self.assertAlmostEqual(columns["news_spike"][0], 4.0)
+
+    def test_no_news_has_zero_spike_not_nan(self):
+        options = NewsFeatureOptions(include_attention=True)
+        columns = window_features(make_bars([["A", 1000]]), make_news([]), options)
+        self.assertEqual(columns["news_spike"].tolist(), [0.0])
+
+    def test_switched_off_adds_nothing(self):
+        columns = window_features(make_bars([["A", 1000]]), make_news([]), NewsFeatureOptions())
+        self.assertEqual(columns, {})
+
+    def test_history_covers_the_baseline(self):
+        options = NewsFeatureOptions(include_attention=True)
+        self.assertEqual(history_needed(options), 10 * DAY_SECONDS)
+        self.assertEqual(history_needed(NewsFeatureOptions()), 0)
+
+
+class TestArticleNovelty(_ConfigTestCase):
+    def test_a_repeat_is_not_novel_and_a_new_story_is(self):
+        # Arrange
+        news = make_news([["A", "a", 0], ["A", "b", 10], ["A", "c", 20]])
+        embeddings = {"a": np.array([1.0, 0.0]), "b": np.array([2.0, 0.0]), "c": np.array([0.0, 1.0])}
+        # Act
+        novelty = article_novelty(news, embeddings)
+        # Assert - first has nothing before it; b repeats a; c is orthogonal
+        np.testing.assert_allclose(novelty, [1.0, 0.0, 1.0])
+
+    def test_articles_outside_the_lookback_are_ignored(self):
+        # Arrange
+        news = make_news([["A", "a", 0], ["A", "b", 8 * DAY_SECONDS]])
+        embeddings = {"a": np.array([1.0, 0.0]), "b": np.array([1.0, 0.0])}
+        # Act / Assert
+        np.testing.assert_allclose(article_novelty(news, embeddings), [1.0, 1.0])
+
+    def test_other_companies_articles_are_ignored(self):
+        news = make_news([["A", "a", 0], ["B", "b", 10]])
+        embeddings = {"a": np.array([1.0, 0.0]), "b": np.array([1.0, 0.0])}
+        np.testing.assert_allclose(article_novelty(news, embeddings), [1.0, 1.0])
+
+    def test_a_missing_embedding_counts_as_novel(self):
+        news = make_news([["A", "a", 0], ["A", "b", 10]])
+        np.testing.assert_allclose(article_novelty(news, {"a": np.array([1.0, 0.0])}), [1.0, 1.0])
+
+    def test_an_opposite_story_caps_at_one(self):
+        news = make_news([["A", "a", 0], ["A", "b", 10]])
+        embeddings = {"a": np.array([1.0, 0.0]), "b": np.array([-1.0, 0.0])}
+        np.testing.assert_allclose(article_novelty(news, embeddings), [1.0, 1.0])
+
+
+if __name__ == "__main__":
+    unittest.main()

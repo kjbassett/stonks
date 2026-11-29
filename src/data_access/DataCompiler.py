@@ -7,7 +7,16 @@ import pandas as pd
 
 from src.data_access.base_dao import BaseDAO
 from src.data_access.db.async_database import AsyncDatabase
-from src.data_access.news_features import NewsFeatureOptions, add_article_columns, slot_columns
+from src.data_access.news_features import (
+    ARTICLE_ORDER,
+    NewsFeatureOptions,
+    add_article_columns,
+    article_novelty,
+    history_needed,
+    slot_columns,
+    window_features,
+)
+from src.data_access.NewsEmbedding import NewsEmbedding
 
 _log = logging.getLogger("data_access.data_compiler")
 
@@ -170,16 +179,22 @@ class DataCompiler(BaseDAO):
         if not data.empty:
             query, params = construct_news_query(
                 data["symbol"].unique().tolist(),
-                int(data["timestamp"].min()) - news_history_threshold,
+                int(data["timestamp"].min()) - max(news_history_threshold, history_needed(options)),
                 int(data["timestamp"].max()),
             )
             news = await self.db.execute_query(
                 query, params, query_type="SELECT", return_type="DataFrame"
             )
-        news = add_article_columns(news)
-        return attach_news_columns(
+        news = add_article_columns(news).sort_values(ARTICLE_ORDER).reset_index(drop=True)
+        if options.include_attention:
+            embeddings = await NewsEmbedding(self.db).get_embeddings(
+                news["news_id"].unique().tolist(), options.embedding_model_name
+            )
+            news["novelty"] = article_novelty(news, embeddings)
+        data = attach_news_columns(
             data, news, num_news, news_history_threshold, slot_columns(options)
         )
+        return data.assign(**window_features(data, news, options))
 
 
 # Rows whose target exceeds this absolute return are dropped rather than kept
