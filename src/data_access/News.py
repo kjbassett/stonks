@@ -1,3 +1,5 @@
+from typing import Dict, List
+
 import pandas as pd
 
 from src.data_access.base_dao import BaseDAO
@@ -45,6 +47,25 @@ class News(BaseDAO):
             query, (company_id, min_timestamp), return_type="DataFrame"
         )
         return data
+
+    async def get_uncategorized_ids(self) -> List[str]:
+        """Return the ids of articles with no event type."""
+        rows = await self.db.execute_query(
+            "SELECT id FROM News WHERE event_type IS NULL", query_type="SELECT"
+        )
+        return [row[0] for row in rows]
+
+    async def set_event_types(self, event_types: Dict[str, str]) -> None:
+        """Store each article's event type.
+
+        Args:
+            event_types: news id -> event type.
+        """
+        await self.db.execute_query(
+            "UPDATE News SET event_type = ? WHERE id = ?",
+            [(event_type, news_id) for news_id, event_type in event_types.items()],
+            many=True, query_type="UPDATE",
+        )
 
     async def delete_non_english(self) -> int:
         """Delete articles whose title fails is_english, with their links and embeddings.

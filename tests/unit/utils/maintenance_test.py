@@ -169,6 +169,11 @@ class TestOrderedSteps(unittest.TestCase):
                 self.assertLess(labels.index("hourly aggregations"),
                                 labels.index(derived))
 
+    def test_news_is_categorized_after_it_is_embedded(self):
+        labels = self.steps()
+        self.assertLess(labels.index("fill news"), labels.index("news embeddings"))
+        self.assertLess(labels.index("news embeddings"), labels.index("categorize news"))
+
     def test_statistics_are_rebuilt_before_optimising(self):
         labels = self.steps()
         self.assertLess(labels.index("analyze"), labels.index("optimize"))

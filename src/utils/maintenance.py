@@ -95,6 +95,7 @@ def _ordered_steps(options: MaintenanceOptions) -> List[Tuple[str, Callable[[], 
     from src.data_sources.market import fill_missing as fill_missing_trading_data
     from src.data_sources.news import fill_missing as fill_missing_news
     from src.data_sources.news_embeddings import compute_news_embeddings
+    from src.data_sources.news_events import categorize_news
     from src.data_sources.watchlist import compute_watchlist
     from src.utils.market_calendar import update_market_calendar
 
@@ -110,6 +111,8 @@ def _ordered_steps(options: MaintenanceOptions) -> List[Tuple[str, Callable[[], 
         ("fill trading data", partial(fill_missing_trading_data, options.companies)),
         ("fill news", partial(fill_missing_news, options.companies)),
         ("news embeddings", compute_news_embeddings),
+        # After embeddings, so most articles classify without re-encoding.
+        ("categorize news", categorize_news),
         # Reads TradingData; the two derived tables below read its output.
         ("hourly aggregations",
          partial(update_hourly_aggregations, options.companies, **lookback)),
