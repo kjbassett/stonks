@@ -1,12 +1,13 @@
 import logging
 import math
-from typing import List, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
 
 from src.data_access.base_dao import BaseDAO
 from src.data_access.db.async_database import AsyncDatabase
+from src.data_access.news_features import NewsFeatureOptions, add_article_columns, slot_columns
 
 _log = logging.getLogger("data_access.data_compiler")
 
@@ -96,6 +97,7 @@ class DataCompiler(BaseDAO):
         include_market_context: bool = True,
         include_industry_context: bool = True,
         target_type: str = TARGET_RETURN,
+        news_features: NewsFeatureOptions = NewsFeatureOptions(),
     ) -> pd.DataFrame:
         """Compile one row per company bar, with features, target and optional news.
 
@@ -120,6 +122,7 @@ class DataCompiler(BaseDAO):
             include_market_context: Join market-wide returns.
             include_industry_context: Join industry returns.
             target_type: TARGET_RETURN or TARGET_RISK_ADJUSTED.
+            news_features: Extra news feature groups, when num_news > 0.
 
         Returns:
             The compiled rows.
@@ -152,12 +155,16 @@ class DataCompiler(BaseDAO):
             if col[:2] == "rn":
                 data = data.drop(columns=[col])
         if num_news > 0:
-            data = await self._attach_news(data, num_news, news_history_threshold)
+            data = await self._attach_news(data, num_news, news_history_threshold, news_features)
         _log.debug("Data dtypes: %s", data.dtypes.to_dict())
         return data
 
     async def _attach_news(
-        self, data: pd.DataFrame, num_news: int, news_history_threshold: int
+        self,
+        data: pd.DataFrame,
+        num_news: int,
+        news_history_threshold: int,
+        options: NewsFeatureOptions,
     ) -> pd.DataFrame:
         news = pd.DataFrame(columns=NEWS_QUERY_COLUMNS)
         if not data.empty:
@@ -169,7 +176,10 @@ class DataCompiler(BaseDAO):
             news = await self.db.execute_query(
                 query, params, query_type="SELECT", return_type="DataFrame"
             )
-        return attach_news_columns(data, news, num_news, news_history_threshold)
+        news = add_article_columns(news)
+        return attach_news_columns(
+            data, news, num_news, news_history_threshold, slot_columns(options)
+        )
 
 
 # Rows whose target exceeds this absolute return are dropped rather than kept
@@ -714,7 +724,9 @@ def construct_dt_columns(aggregation_interval: str) -> List[str]:
     return columns
 
 
-NEWS_QUERY_COLUMNS = ["symbol", "news_id", "sentiment", "news_timestamp"]
+NEWS_QUERY_COLUMNS = [
+    "symbol", "news_id", "sentiment", "news_timestamp", "source", "event_type", "n_companies",
+]
 SENTIMENT_SCORES = {"positive": 1.0, "negative": -1.0}
 # Neutral, unscored and absent articles all read as 0, as the old SQL CASE did.
 NEUTRAL_SENTIMENT = 0.0
@@ -739,17 +751,24 @@ def construct_news_query(
     """
     placeholders = ",".join("?" * len(symbols))
     query = f"""
-SELECT c.symbol, n.id AS news_id, ncl.sentiment, n.timestamp AS news_timestamp
+SELECT c.symbol, n.id AS news_id, ncl.sentiment, n.timestamp AS news_timestamp,
+       n.source, n.event_type, links.n_companies
 FROM NewsCompanyLink ncl
 JOIN News n ON n.id = ncl.news_id
 JOIN Company c ON c.id = ncl.company_id
+JOIN (SELECT news_id, COUNT(*) AS n_companies FROM NewsCompanyLink GROUP BY news_id) links
+  ON links.news_id = n.id
 WHERE c.symbol IN ({placeholders}) AND n.timestamp BETWEEN ? AND ?
 """
     return query, (*symbols, min_timestamp, max_timestamp)
 
 
 def attach_news_columns(
-    bars: pd.DataFrame, news: pd.DataFrame, num_news: int, news_history_threshold: int
+    bars: pd.DataFrame,
+    news: pd.DataFrame,
+    num_news: int,
+    news_history_threshold: int,
+    article_columns: Optional[Dict[str, object]] = None,
 ) -> pd.DataFrame:
     """Add news{i}_id, news{i}_sentiment and news{i}_age for each bar's newest articles.
 
@@ -758,12 +777,14 @@ def attach_news_columns(
 
     Args:
         bars: Frame with symbol and timestamp columns.
-        news: Frame with NEWS_QUERY_COLUMNS.
+        news: Frame with symbol, news_id, sentiment, news_timestamp and any article_columns.
         num_news: How many articles to attach per bar.
         news_history_threshold: Oldest an article may be, in seconds.
+        article_columns: More news columns to attach per slot as news{i}_<name>,
+            mapped to the value used when the slot is empty.
 
     Returns:
-        bars with 3 * num_news columns added, in its original row order.
+        bars with the slot columns added, in its original row order.
     """
     # news_id breaks timestamp ties, so the slot order never depends on row order.
     news = news.sort_values(["symbol", "news_timestamp", "news_id"]).reset_index(drop=True)
@@ -782,6 +803,8 @@ def attach_news_columns(
         sentiment = picked["sentiment"].map(SENTIMENT_SCORES).fillna(NEUTRAL_SENTIMENT)
         columns[f"news{slot}_sentiment"] = np.where(is_found, sentiment.to_numpy(), NEUTRAL_SENTIMENT)
         columns[f"news{slot}_age"] = np.where(is_found, age, np.nan)
+        for name, empty_value in (article_columns or {}).items():
+            columns[f"news{slot}_{name}"] = np.where(is_found, picked[name].to_numpy(), empty_value)
     return bars.assign(**columns)
 
 

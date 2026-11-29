@@ -5,6 +5,9 @@ import sqlite3
 import numpy as np
 import pandas as pd
 
+from src.data_access.news_features import (
+    NO_CATEGORY, NewsFeatureOptions, add_article_columns, slot_columns,
+)
 from src.data_access.DataCompiler import (
     COMPANY_METRICS_ALIAS,
     MAX_ABS_TARGET,
@@ -180,10 +183,11 @@ class TestConstructNewsQuery(unittest.TestCase):
         connection = sqlite3.connect(":memory:")
         connection.executescript("""
             CREATE TABLE Company (id INTEGER, symbol TEXT);
-            CREATE TABLE News (id TEXT, timestamp INTEGER);
+            CREATE TABLE News (id TEXT, timestamp INTEGER, source TEXT, event_type TEXT);
             CREATE TABLE NewsCompanyLink (company_id INTEGER, news_id TEXT, sentiment TEXT);
             INSERT INTO Company VALUES (1, 'AAPL'), (2, 'MSFT');
-            INSERT INTO News VALUES ('a', 150), ('b', 150), ('late', 999);
+            INSERT INTO News VALUES ('a', 150, 'Zacks', 'dividend'), ('b', 150, NULL, NULL),
+                                    ('late', 999, NULL, NULL);
             INSERT INTO NewsCompanyLink VALUES (1, 'a', 'positive'), (2, 'b', 'negative'),
                                                (1, 'late', 'positive');
         """)
@@ -196,12 +200,30 @@ class TestConstructNewsQuery(unittest.TestCase):
         self.assertEqual(list(news.columns), NEWS_QUERY_COLUMNS)
         self.assertEqual(news["news_id"].tolist(), ["a"])
 
+    def test_counts_every_company_an_article_mentions(self):
+        # Arrange - 'a' is linked to both companies, though only AAPL is asked for.
+        connection = sqlite3.connect(":memory:")
+        connection.executescript("""
+            CREATE TABLE Company (id INTEGER, symbol TEXT);
+            CREATE TABLE News (id TEXT, timestamp INTEGER, source TEXT, event_type TEXT);
+            CREATE TABLE NewsCompanyLink (company_id INTEGER, news_id TEXT, sentiment TEXT);
+            INSERT INTO Company VALUES (1, 'AAPL'), (2, 'MSFT');
+            INSERT INTO News VALUES ('a', 150, 'Zacks', 'dividend');
+            INSERT INTO NewsCompanyLink VALUES (1, 'a', NULL), (2, 'a', NULL);
+        """)
+        query, params = construct_news_query(["AAPL"], 100, 200)
+        # Act
+        news = pd.read_sql(query, connection, params=params)
+        # Assert
+        self.assertEqual(news[["source", "event_type", "n_companies"]].values.tolist(),
+                         [["Zacks", "dividend", 2]])
+
     def test_an_empty_symbol_list_matches_nothing(self):
         # Arrange - invalid input: no companies to fetch for
         connection = sqlite3.connect(":memory:")
         connection.executescript("""
             CREATE TABLE Company (id INTEGER, symbol TEXT);
-            CREATE TABLE News (id TEXT, timestamp INTEGER);
+            CREATE TABLE News (id TEXT, timestamp INTEGER, source TEXT, event_type TEXT);
             CREATE TABLE NewsCompanyLink (company_id INTEGER, news_id TEXT, sentiment TEXT);
         """)
         query, params = construct_news_query([], 0, 1)
@@ -219,7 +241,7 @@ class TestAttachNewsColumns(unittest.TestCase):
     THRESHOLD = 100
 
     def make_news(self, rows: list) -> pd.DataFrame:
-        return pd.DataFrame(rows, columns=NEWS_QUERY_COLUMNS)
+        return pd.DataFrame(rows, columns=["symbol", "news_id", "sentiment", "news_timestamp"])
 
     def test_attaches_the_newest_articles_in_order(self):
         # Arrange
@@ -320,6 +342,53 @@ class TestAttachNewsColumns(unittest.TestCase):
         # Act / Assert
         with self.assertRaises(KeyError):
             attach_news_columns(bars, self.make_news([]), 1, self.THRESHOLD)
+
+
+class TestSlotArticleColumns(unittest.TestCase):
+    """Extra per-article columns ride along in each slot."""
+
+    THRESHOLD = 100
+
+    def make_news(self, rows: list) -> pd.DataFrame:
+        frame = pd.DataFrame(rows, columns=NEWS_QUERY_COLUMNS)
+        return add_article_columns(frame)
+
+    def test_relevance_and_source_are_attached(self):
+        # Arrange
+        bars = pd.DataFrame({"symbol": ["AAA"], "timestamp": [1000]})
+        news = self.make_news([["AAA", "a", None, 990, "Zacks", "dividend", 4]])
+        # Act
+        out = attach_news_columns(bars, news, 1, self.THRESHOLD,
+                                  slot_columns(NewsFeatureOptions(include_source=True)))
+        # Assert
+        self.assertEqual(out.loc[0, "news1_relevance"], 0.25)
+        self.assertEqual(out.loc[0, "news1_source"], "Zacks")
+
+    def test_an_empty_slot_gets_the_defaults(self):
+        # Arrange
+        bars = pd.DataFrame({"symbol": ["AAA"], "timestamp": [1000]})
+        news = self.make_news([["AAA", "a", None, 990, "Zacks", "dividend", 1]])
+        # Act
+        out = attach_news_columns(bars, news, 2, self.THRESHOLD,
+                                  slot_columns(NewsFeatureOptions(include_source=True)))
+        # Assert
+        self.assertEqual(out.loc[0, "news2_relevance"], 0.0)
+        self.assertEqual(out.loc[0, "news2_source"], NO_CATEGORY)
+
+    def test_a_missing_source_reads_as_none(self):
+        news = self.make_news([["AAA", "a", None, 990, None, None, 1]])
+        self.assertEqual(news.loc[0, "source"], NO_CATEGORY)
+
+    def test_switched_off_adds_no_columns(self):
+        # Arrange
+        bars = pd.DataFrame({"symbol": ["AAA"], "timestamp": [1000]})
+        news = self.make_news([["AAA", "a", None, 990, "Zacks", "dividend", 1]])
+        # Act
+        out = attach_news_columns(bars, news, 1, self.THRESHOLD,
+                                  slot_columns(NewsFeatureOptions()))
+        # Assert
+        self.assertNotIn("news1_source", out.columns)
+        self.assertNotIn("news1_relevance", out.columns)
 
 
 class TestIndustryPerformanceColumns(unittest.TestCase):
