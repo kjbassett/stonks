@@ -40,11 +40,10 @@ class News(BaseDAO):
         )
         return data
 
-    async def get_uncategorized_ids(self) -> List[str]:
-        """Return the ids of articles with no event type."""
-        rows = await self.db.execute_query(
-            "SELECT id FROM News WHERE event_type IS NULL", query_type="SELECT"
-        )
+    async def get_ids(self, uncategorized_only: bool = False) -> List[str]:
+        """Return article ids, optionally only those with no event type."""
+        where = " WHERE event_type IS NULL" if uncategorized_only else ""
+        rows = await self.db.execute_query(f"SELECT id FROM News{where}", query_type="SELECT")
         return [row[0] for row in rows]
 
     async def set_event_types(self, event_types: Dict[str, str]) -> None:

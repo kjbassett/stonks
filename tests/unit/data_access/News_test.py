@@ -64,6 +64,35 @@ class TestEventTypeMigration(_NewsDbTestCase):
         self.assertFalse(await self.dao.table_exists())
 
 
+class TestGetIds(_NewsDbTestCase):
+    async def asyncSetUp(self):
+        await super().asyncSetUp()
+        await self.dao.init2()
+
+    async def _add(self, news_id: str, event_type: str | None) -> None:
+        await self.db.execute_query(
+            "INSERT INTO News (id, source, timestamp, title, event_type) VALUES (?, 's', 1, ?, ?)",
+            (news_id, news_id, event_type), query_type="INSERT",
+        )
+
+    async def test_returns_every_article(self):
+        # Arrange
+        await self._add("a", "dividend")
+        await self._add("b", None)
+        # Act / Assert
+        self.assertEqual(set(await self.dao.get_ids()), {"a", "b"})
+
+    async def test_uncategorized_only_skips_typed_articles(self):
+        # Arrange
+        await self._add("a", "dividend")
+        await self._add("b", None)
+        # Act / Assert
+        self.assertEqual(await self.dao.get_ids(uncategorized_only=True), ["b"])
+
+    async def test_an_empty_table_has_no_ids(self):
+        self.assertEqual(await self.dao.get_ids(uncategorized_only=True), [])
+
+
 class TestDeleteNonEnglish(_NewsDbTestCase):
     async def asyncSetUp(self):
         await super().asyncSetUp()

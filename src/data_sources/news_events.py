@@ -1,64 +1,64 @@
-"""Tag each article with an event type by its similarity to example headlines."""
+"""Tag each article with an event type, using a classifier trained on hand-labelled articles."""
 
 import logging
 from typing import Dict, List, Tuple
 
 import numpy as np
+import pandas as pd
+from sklearn.linear_model import LogisticRegression
 
 from src.data_access.dao_manager import dao_manager
 from src.data_sources.news_embeddings import (
     DEFAULT_EMBEDDING_MODEL, build_text, encode_texts, load_texts,
 )
-from src.utils.news_event_types import EVENT_PROTOTYPES, OTHER_EVENT
+from src.utils.news_event_types import EVENT_TYPES, LABELS_PATH
 from src.utils.project_utilities import config
 from webrock.decorator import plugin
 
 _log = logging.getLogger("data_sources.news_events")
 
-_prototype_cache: Dict[str, Dict[str, np.ndarray]] = {}
+_MAX_TRAINING_ITERATIONS = 5000
+_classifier_cache: Dict[str, LogisticRegression] = {}
 
 
-def _normalize(rows: np.ndarray) -> np.ndarray:
-    """Scale rows to unit length so a dot product is cosine similarity."""
-    return rows / np.linalg.norm(rows, axis=1, keepdims=True)
+def load_labels(path: str = LABELS_PATH) -> pd.DataFrame:
+    """Read hand labels, rejecting any event type outside EVENT_TYPES."""
+    labels = pd.read_csv(path, keep_default_na=False)
+    unknown = set(labels["event_type"]) - set(EVENT_TYPES)
+    if unknown:
+        raise ValueError(f"Unknown event types in {path}: {sorted(unknown)}")
+    return labels
 
 
-def classify_embeddings(
-    embeddings: np.ndarray, prototype_embeddings: Dict[str, np.ndarray]
+async def _train_classifier(model_name: str) -> LogisticRegression:
+    """Fit on the hand labels' embeddings. Balanced weights keep rare types from vanishing."""
+    labels = load_labels(LABELS_PATH)
+    texts = [build_text(title, body) for title, body in zip(labels["title"], labels["body"])]
+    classifier = LogisticRegression(
+        C=config["news"]["event_classifier_inverse_regularization"],
+        class_weight="balanced",
+        max_iter=_MAX_TRAINING_ITERATIONS,
+    )
+    classifier.fit(await encode_texts(texts, model_name), labels["event_type"])
+    _log.info("Trained the event classifier on %d labelled articles", len(labels))
+    return classifier
+
+
+async def _load_classifier(model_name: str) -> LogisticRegression:
+    """Train once per model and process; training takes seconds."""
+    if model_name not in _classifier_cache:
+        _classifier_cache[model_name] = await _train_classifier(model_name)
+    return _classifier_cache[model_name]
+
+
+async def classify_stored_embeddings(
+    embeddings: np.ndarray, model_name: str = DEFAULT_EMBEDDING_MODEL
 ) -> List[str]:
-    """Return each article's closest event type, or OTHER_EVENT below the threshold.
-
-    Args:
-        embeddings: One row per article.
-        prototype_embeddings: Event type -> one row per example headline.
-
-    Returns:
-        One event type per article.
-    """
+    """Classify embeddings that are already stored, without re-encoding."""
     if len(embeddings) == 0:
         return []
-    names = list(prototype_embeddings)
-    articles = _normalize(np.asarray(embeddings, dtype=float))
-    scores = np.stack(
-        [(articles @ _normalize(prototype_embeddings[name]).T).max(axis=1) for name in names],
-        axis=1,
-    )
-    best = scores.argmax(axis=1)
-    threshold = config["news"]["min_event_similarity"]
-    return [
-        names[column] if scores[row, column] >= threshold else OTHER_EVENT
-        for row, column in enumerate(best)
-    ]
-
-
-async def _encode_prototypes(model_name: str) -> Dict[str, np.ndarray]:
-    """Embed EVENT_PROTOTYPES once per model."""
-    if model_name not in _prototype_cache:
-        _prototype_cache[model_name] = {
-            name: await encode_texts(headlines, model_name)
-            for name, headlines in EVENT_PROTOTYPES.items()
-        }
-    return _prototype_cache[model_name]
+    classifier = await _load_classifier(model_name)
+    return classifier.predict(np.asarray(embeddings)).tolist()
 
 
 async def classify_texts(
@@ -75,13 +75,6 @@ async def classify_texts(
     """
     embeddings = await encode_texts(texts, model_name)
     return embeddings, await classify_stored_embeddings(embeddings, model_name)
-
-
-async def classify_stored_embeddings(
-    embeddings: np.ndarray, model_name: str = DEFAULT_EMBEDDING_MODEL
-) -> List[str]:
-    """Classify embeddings that are already stored, without re-encoding."""
-    return classify_embeddings(embeddings, await _encode_prototypes(model_name))
 
 
 async def _classify_ids(news_ids: List[str], model_name: str) -> Dict[str, str]:
@@ -104,19 +97,20 @@ async def _classify_ids(news_ids: List[str], model_name: str) -> Dict[str, str]:
 
 @plugin()
 async def categorize_news(
-    model_name: str = DEFAULT_EMBEDDING_MODEL, batch_size: int = 256
+    model_name: str = DEFAULT_EMBEDDING_MODEL, batch_size: int = 256, recategorize: bool = False
 ) -> str:
-    """Give an event type to every article that has none.
+    """Give an event type to every article that has none, or to all.
 
     Args:
         model_name: sentence-transformers model identifier.
         batch_size: Articles classified at once.
+        recategorize: Classify every article again, e.g. after adding labels.
 
     Returns:
         How many articles were categorized.
     """
     news_dao = dao_manager.get_dao("News")
-    news_ids = await news_dao.get_uncategorized_ids()
+    news_ids = await news_dao.get_ids(uncategorized_only=not recategorize)
     for start in range(0, len(news_ids), batch_size):
         await news_dao.set_event_types(
             await _classify_ids(news_ids[start:start + batch_size], model_name)
