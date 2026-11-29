@@ -10,6 +10,7 @@ from src.data_access import news_features
 from src.data_access.news_features import (
     ARTICLE_ORDER,
     DAY_SECONDS,
+    NO_CATEGORY,
     NewsFeatureOptions,
     article_novelty,
     history_needed,
@@ -93,6 +94,42 @@ class TestAttentionFeatures(_ConfigTestCase):
         options = NewsFeatureOptions(include_attention=True)
         self.assertEqual(history_needed(options), 10 * DAY_SECONDS)
         self.assertEqual(history_needed(NewsFeatureOptions()), 0)
+
+
+class TestEventTypeFeatures(_ConfigTestCase):
+    def setUp(self):
+        super().setUp()
+        patcher = patch.object(news_features, "EVENT_TYPES", ("dividend", "lawsuit", "other"))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.options = NewsFeatureOptions(include_event_types=True, window=100)
+
+    def test_each_type_is_counted_over_the_window(self):
+        # Arrange
+        news = make_news([["A", "a", 950], ["A", "b", 960], ["A", "c", 970], ["A", "old", 800]])
+        news["event_type"] = ["lawsuit", "lawsuit", "dividend", "lawsuit"]
+        # Act
+        columns = window_features(make_bars([["A", 1000]]), news, self.options)
+        # Assert
+        self.assertEqual({k: v[0] for k, v in columns.items()},
+                         {"news_events_dividend": 1, "news_events_lawsuit": 2, "news_events_other": 0})
+
+    def test_an_uncategorized_article_counts_toward_no_type(self):
+        # Arrange
+        news = make_news([["A", "a", 950]])
+        news["event_type"] = [NO_CATEGORY]
+        # Act
+        columns = window_features(make_bars([["A", 1000]]), news, self.options)
+        # Assert
+        self.assertEqual(sum(v[0] for v in columns.values()), 0)
+
+    def test_every_type_gets_a_column_even_with_no_news(self):
+        news = make_news([]).assign(event_type=pd.Series(dtype=object))
+        columns = window_features(make_bars([["A", 1000]]), news, self.options)
+        self.assertEqual(len(columns), 3)
+
+    def test_history_covers_the_window(self):
+        self.assertEqual(history_needed(self.options), 100)
 
 
 class TestArticleNovelty(_ConfigTestCase):

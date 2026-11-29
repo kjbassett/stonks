@@ -6,6 +6,7 @@ from typing import Dict
 import numpy as np
 import pandas as pd
 
+from src.utils.news_event_types import EVENT_TYPES
 from src.utils.project_utilities import config
 
 HOUR_SECONDS = 60 * 60
@@ -36,6 +37,7 @@ def add_article_columns(news: pd.DataFrame) -> pd.DataFrame:
     return news.assign(
         relevance=1.0 / news["n_companies"].clip(lower=1),
         source=news["source"].fillna(NO_CATEGORY),
+        event_type=news["event_type"].fillna(NO_CATEGORY),
     )
 
 
@@ -46,6 +48,8 @@ def slot_columns(options: NewsFeatureOptions) -> Dict[str, object]:
         columns.update(relevance=0.0, source=NO_CATEGORY)
     if options.include_attention:
         columns.update(novelty=0.0)
+    if options.include_event_types:
+        columns.update(event_type=NO_CATEGORY)
     return columns
 
 
@@ -55,7 +59,7 @@ def _baseline_seconds() -> int:
 
 def history_needed(options: NewsFeatureOptions) -> int:
     """How long before the first bar articles must be fetched for these features."""
-    needs = [0]
+    needs = [options.window if options.include_event_types else 0]
     if options.include_attention:
         needs += [_baseline_seconds(), config["news_features"]["novelty_lookback_days"] * DAY_SECONDS]
     return max(needs)
@@ -145,4 +149,8 @@ def window_features(
         columns["news_spike"] = np.divide(
             count, expected, out=np.zeros(len(bars)), where=expected > 0
         )
+    if options.include_event_types:
+        is_type = (news["event_type"].to_numpy()[:, None] == np.array(EVENT_TYPES)).astype(float)
+        counts = window_sums(bars, news, is_type, options.window)
+        columns.update({f"news_events_{name}": counts[:, i] for i, name in enumerate(EVENT_TYPES)})
     return columns

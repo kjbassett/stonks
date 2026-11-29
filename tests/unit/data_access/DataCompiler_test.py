@@ -379,6 +379,16 @@ class TestSlotArticleColumns(unittest.TestCase):
         news = self.make_news([["AAA", "a", None, 990, None, None, 1]])
         self.assertEqual(news.loc[0, "source"], NO_CATEGORY)
 
+    def test_the_event_type_is_attached_and_a_missing_one_reads_as_none(self):
+        # Arrange
+        bars = pd.DataFrame({"symbol": ["AAA"], "timestamp": [1000]})
+        news = self.make_news([["AAA", "a", None, 990, "Zacks", None, 1]])
+        # Act
+        out = attach_news_columns(bars, news, 1, self.THRESHOLD,
+                                  slot_columns(NewsFeatureOptions(include_event_types=True)))
+        # Assert
+        self.assertEqual(out.loc[0, "news1_event_type"], NO_CATEGORY)
+
     def test_switched_off_adds_no_columns(self):
         # Arrange
         bars = pd.DataFrame({"symbol": ["AAA"], "timestamp": [1000]})
