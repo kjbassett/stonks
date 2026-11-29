@@ -10,7 +10,7 @@ import torch
 from missforest import MissForest
 from sklearn.preprocessing import OneHotEncoder
 from src.data_access.dao_manager import dao_manager
-from src.data_access.news_features import NewsFeatureOptions
+from src.utils.news_features import NewsFeatureOptions
 
 _NEWS_ID_PAT = re.compile(r"^news\d+_id$")
 _log = logging.getLogger("prediction.pipeline")

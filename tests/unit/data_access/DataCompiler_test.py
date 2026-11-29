@@ -5,7 +5,7 @@ import sqlite3
 import numpy as np
 import pandas as pd
 
-from src.data_access.news_features import (
+from src.utils.news_features import (
     NO_CATEGORY, NewsFeatureOptions, add_article_columns, slot_columns,
 )
 from src.data_access.DataCompiler import (

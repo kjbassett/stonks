@@ -6,8 +6,8 @@ from unittest.mock import patch
 import numpy as np
 import pandas as pd
 
-from src.data_access import news_features
-from src.data_access.news_features import (
+from src.utils import news_features
+from src.utils.news_features import (
     ARTICLE_ORDER,
     DAY_SECONDS,
     NO_CATEGORY,

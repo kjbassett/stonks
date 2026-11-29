@@ -7,7 +7,7 @@ import pandas as pd
 
 from src.data_access.base_dao import BaseDAO
 from src.data_access.db.async_database import AsyncDatabase
-from src.data_access.news_features import (
+from src.utils.news_features import (
     ARTICLE_ORDER,
     NEUTRAL_SENTIMENT,
     SENTIMENT_SCORES,
