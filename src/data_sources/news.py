@@ -7,11 +7,11 @@ _log = logging.getLogger("data_sources.news")
 
 from massive import RESTClient
 from src.data_access.dao_manager import dao_manager
-from src.data_access.News import is_english
 from src.data_sources.news_embeddings import DEFAULT_EMBEDDING_MODEL, build_text
 from src.data_sources.news_events import classify_texts
 from src.data_sources.missing_data import fill_gaps
 from src.data_sources.tickers import get_or_create_company
+from src.utils.language import is_english
 from src.utils.project_utilities import make_rest_client
 from webrock.decorator import plugin
 

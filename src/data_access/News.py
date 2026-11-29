@@ -4,19 +4,11 @@ import pandas as pd
 
 from src.data_access.base_dao import BaseDAO
 from src.data_access.db.async_database import AsyncDatabase
-from src.utils.project_utilities import config
+from src.utils.language import is_english
 
 # Tables holding rows keyed by an article id, children first.
 _ARTICLE_TABLES = (("NewsCompanyLink", "news_id"), ("NewsEmbedding", "news_id"), ("News", "id"))
 _DELETE_CHUNK = 500
-
-
-def is_english(text: str | None) -> bool:
-    """Whether enough of text is ASCII to be English. Translations of a release fail it."""
-    if not text:
-        return True
-    ascii_count = sum(char.isascii() for char in text)
-    return ascii_count / len(text) >= config["news"]["min_ascii_share"]
 
 
 class News(BaseDAO):

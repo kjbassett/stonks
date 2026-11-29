@@ -5,7 +5,7 @@ import tempfile
 import unittest
 
 from src.data_access.db.async_database import AsyncDatabase
-from src.data_access.News import News, is_english
+from src.data_access.News import News
 
 _OLD_NEWS_SCHEMA = """
 CREATE TABLE News (
@@ -62,27 +62,6 @@ class TestEventTypeMigration(_NewsDbTestCase):
         await self.dao.init2()
         # Assert
         self.assertFalse(await self.dao.table_exists())
-
-
-class TestIsEnglish(unittest.TestCase):
-    def test_an_english_title_passes(self):
-        self.assertTrue(is_english("Bitget launches Stock+ for crypto-native investors"))
-
-    def test_a_chinese_translation_fails(self):
-        self.assertFalse(is_english("Bitget 推出 Stock+，为加密货币原生投资者带来真实美股"))
-
-    def test_exactly_the_threshold_passes(self):
-        # Arrange - 9 ASCII characters out of 10.
-        title = "abcdefghi" + "é"
-        # Act / Assert
-        self.assertTrue(is_english(title))
-
-    def test_just_below_the_threshold_fails(self):
-        self.assertFalse(is_english("abcdefgh" + "éé"))
-
-    def test_an_empty_or_missing_title_is_kept(self):
-        self.assertTrue(is_english(""))
-        self.assertTrue(is_english(None))
 
 
 class TestDeleteNonEnglish(_NewsDbTestCase):
