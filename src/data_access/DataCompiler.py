@@ -9,6 +9,8 @@ from src.data_access.base_dao import BaseDAO
 from src.data_access.db.async_database import AsyncDatabase
 from src.data_access.news_features import (
     ARTICLE_ORDER,
+    NEUTRAL_SENTIMENT,
+    SENTIMENT_SCORES,
     NewsFeatureOptions,
     add_article_columns,
     article_novelty,
@@ -742,9 +744,6 @@ def construct_dt_columns(aggregation_interval: str) -> List[str]:
 NEWS_QUERY_COLUMNS = [
     "symbol", "news_id", "sentiment", "news_timestamp", "source", "event_type", "n_companies",
 ]
-SENTIMENT_SCORES = {"positive": 1.0, "negative": -1.0}
-# Neutral, unscored and absent articles all read as 0, as the old SQL CASE did.
-NEUTRAL_SENTIMENT = 0.0
 
 
 def construct_news_query(

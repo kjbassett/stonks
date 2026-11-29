@@ -13,6 +13,9 @@ HOUR_SECONDS = 60 * 60
 DAY_SECONDS = 24 * HOUR_SECONDS
 # Filled in a slot with no article, and for an article with no source.
 NO_CATEGORY = "none"
+SENTIMENT_SCORES = {"positive": 1.0, "negative": -1.0}
+# Neutral, unscored and absent articles all read as 0, as the old SQL CASE did.
+NEUTRAL_SENTIMENT = 0.0
 # Articles must be sorted this way for the per-symbol window arithmetic.
 ARTICLE_ORDER = ["symbol", "news_timestamp", "news_id"]
 
@@ -30,12 +33,13 @@ class NewsFeatureOptions:
 
 
 def add_article_columns(news: pd.DataFrame) -> pd.DataFrame:
-    """Add per-article relevance and fill a missing source.
+    """Add per-article relevance and sentiment score, and fill missing categories.
 
     Relevance is 1 / companies mentioned, so a 40-ticker roundup counts little.
     """
     return news.assign(
         relevance=1.0 / news["n_companies"].clip(lower=1),
+        sentiment_score=news["sentiment"].map(SENTIMENT_SCORES).fillna(NEUTRAL_SENTIMENT),
         source=news["source"].fillna(NO_CATEGORY),
         event_type=news["event_type"].fillna(NO_CATEGORY),
     )
@@ -57,11 +61,17 @@ def _baseline_seconds() -> int:
     return config["news_features"]["baseline_days"] * DAY_SECONDS
 
 
+def _sentiment_lag_seconds() -> int:
+    return config["news_features"]["sentiment_change_lag_hours"] * HOUR_SECONDS
+
+
 def history_needed(options: NewsFeatureOptions) -> int:
     """How long before the first bar articles must be fetched for these features."""
     needs = [options.window if options.include_event_types else 0]
     if options.include_attention:
         needs += [_baseline_seconds(), config["news_features"]["novelty_lookback_days"] * DAY_SECONDS]
+    if options.include_sentiment:
+        needs += [_baseline_seconds(), _sentiment_lag_seconds() + options.window]
     return max(needs)
 
 
@@ -153,4 +163,29 @@ def window_features(
         is_type = (news["event_type"].to_numpy()[:, None] == np.array(EVENT_TYPES)).astype(float)
         counts = window_sums(bars, news, is_type, options.window)
         columns.update({f"news_events_{name}": counts[:, i] for i, name in enumerate(EVENT_TYPES)})
+    if options.include_sentiment:
+        columns.update(_sentiment_features(bars, news, options.window))
     return columns
+
+
+def _sentiment_features(bars: pd.DataFrame, news: pd.DataFrame, window: int) -> Dict[str, np.ndarray]:
+    """Relevance-weighted sentiment mean, std, 3-day change and level against the baseline."""
+    weight = news["relevance"].to_numpy(dtype=float)
+    score = news["sentiment_score"].to_numpy(dtype=float)
+    values = np.column_stack([np.ones(len(news)), weight, weight * score, weight * score**2])
+
+    def mean_over(sums: np.ndarray, column: int = 2) -> np.ndarray:
+        return np.divide(sums[:, column], sums[:, 1], out=np.zeros(len(sums)), where=sums[:, 1] > 0)
+
+    now = window_sums(bars, news, values, window)
+    lagged_bars = bars.assign(timestamp=bars["timestamp"] - _sentiment_lag_seconds())
+    mean = mean_over(now)
+    variance = np.clip(mean_over(now, column=3) - mean**2, 0.0, None)
+    return {
+        "sentiment_mean": mean,
+        "sentiment_std": np.where(now[:, 0] >= 2, np.sqrt(variance), 0.0),
+        "sentiment_change": mean - mean_over(window_sums(lagged_bars, news, values, window)),
+        "sentiment_centered": np.where(
+            now[:, 0] > 0, mean - mean_over(window_sums(bars, news, values, _baseline_seconds())), 0.0
+        ),
+    }

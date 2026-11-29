@@ -12,6 +12,7 @@ from src.data_access.news_features import (
     DAY_SECONDS,
     NO_CATEGORY,
     NewsFeatureOptions,
+    add_article_columns,
     article_novelty,
     history_needed,
     window_features,
@@ -130,6 +131,66 @@ class TestEventTypeFeatures(_ConfigTestCase):
 
     def test_history_covers_the_window(self):
         self.assertEqual(history_needed(self.options), 100)
+
+
+class TestSentimentFeatures(_ConfigTestCase):
+    def setUp(self):
+        super().setUp()
+        self.options = NewsFeatureOptions(include_sentiment=True, window=DAY_SECONDS)
+        self.now = 20 * DAY_SECONDS
+
+    def make(self, rows: list) -> pd.DataFrame:
+        """rows: (seconds before now, sentiment, companies mentioned)."""
+        news = pd.DataFrame({
+            "symbol": "A", "news_id": [str(i) for i in range(len(rows))],
+            "news_timestamp": [self.now - ago for ago, _, _ in rows],
+            "sentiment": [sentiment for _, sentiment, _ in rows],
+            "n_companies": [companies for _, _, companies in rows],
+            "source": None, "event_type": None,
+        })
+        return add_article_columns(news).sort_values(ARTICLE_ORDER).reset_index(drop=True)
+
+    def features(self, news: pd.DataFrame) -> dict:
+        columns = window_features(make_bars([["A", self.now]]), news, self.options)
+        return {name: value[0] for name, value in columns.items()}
+
+    def test_the_mean_weights_by_relevance(self):
+        # Arrange - a single-company positive outweighs a 3-company negative 3:1.
+        news = self.make([(100, "positive", 1), (200, "negative", 3)])
+        # Act / Assert
+        self.assertAlmostEqual(self.features(news)["sentiment_mean"], (1 - 1 / 3) / (4 / 3))
+
+    def test_std_measures_disagreement(self):
+        news = self.make([(100, "positive", 1), (200, "negative", 1)])
+        self.assertAlmostEqual(self.features(news)["sentiment_std"], 1.0)
+
+    def test_a_single_article_has_zero_std(self):
+        self.assertEqual(self.features(self.make([(100, "positive", 1)]))["sentiment_std"], 0.0)
+
+    def test_change_compares_with_three_days_earlier(self):
+        # Arrange - negative 3 days ago, positive now.
+        news = self.make([(100, "positive", 1), (3 * DAY_SECONDS + 100, "negative", 1)])
+        # Act / Assert
+        self.assertAlmostEqual(self.features(news)["sentiment_change"], 2.0)
+
+    def test_centered_is_against_the_baseline(self):
+        # Arrange - today positive; baseline holds today plus 3 older negatives.
+        news = self.make([(100, "positive", 1)] + [(d * DAY_SECONDS, "negative", 1) for d in (2, 4, 6)])
+        # Act / Assert - mean 1 minus baseline mean -0.5
+        self.assertAlmostEqual(self.features(news)["sentiment_centered"], 1.5)
+
+    def test_no_news_in_the_window_is_all_zero(self):
+        values = self.features(self.make([(5 * DAY_SECONDS, "negative", 1)]))
+        self.assertEqual(
+            (values["sentiment_mean"], values["sentiment_std"], values["sentiment_centered"]),
+            (0.0, 0.0, 0.0),
+        )
+
+    def test_unscored_articles_read_as_neutral(self):
+        self.assertEqual(self.features(self.make([(100, None, 1)]))["sentiment_mean"], 0.0)
+
+    def test_history_covers_the_lag_and_the_baseline(self):
+        self.assertEqual(history_needed(self.options), 10 * DAY_SECONDS)
 
 
 class TestArticleNovelty(_ConfigTestCase):
