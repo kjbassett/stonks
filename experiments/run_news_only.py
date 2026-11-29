@@ -48,8 +48,8 @@ async def launch() -> None:
         generations=GENERATIONS,
         notes=(
             f"{WINDOW_DAYS}-day window, news-only rows (require_news), "
-            "num_news 1, text subnet [1, 2], MSE/val-loss selection, thin "
-            "bars kept in sequences, context tables rebuilt. "
+            "num_news [1, 2, 3], news feature groups and window searched, "
+            "60/10/30 split, text subnet [1, 2], MSE/val-loss selection. "
             f"{POP_SIZE} organisms, {GENERATIONS} generations."
         ),
     )
